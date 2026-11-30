@@ -68,7 +68,7 @@ export class AuthService {
       throw new BadRequestException(insertErr.message);
     }
 
-    const backendUrl = process.env.BACKEND_URL || 'https://api.pnafrica.com';
+    const backendUrl = process.env.BACKEND_URL || 'https://pna-backend.onrender.com';
     const verificationUrl = `${backendUrl}/auth/admin/verify?token=${encodeURIComponent(rawToken)}`;
 
     await this.emailService.sendAdminMagicLoginEmail(
@@ -170,7 +170,7 @@ export class AuthService {
     }
 
     const hashedAuthToken = linkData.properties?.hashed_token || '';
-    const dashboardUrl = `https://www.pnafrica.com/admin/dashboard?token_hash=${encodeURIComponent(
+    const dashboardUrl = `http://localhost:3000/admin/dashboard?token_hash=${encodeURIComponent(
       hashedAuthToken,
     )}&type=magiclink&email=${encodeURIComponent(tokenRow.email)}`;
 
