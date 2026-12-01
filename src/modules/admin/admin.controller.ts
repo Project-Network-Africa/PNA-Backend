@@ -65,6 +65,7 @@ import {
   AssignApplicantsMentorDto,
   RejectApplicantsDto,
 } from './dto/admin-applicant-detail.dto.js';
+
 @ApiTags('Admin Portal - Dashboard')
 @Controller('admin')
 export class AdminController {
@@ -259,10 +260,10 @@ export class AdminController {
     return this.adminService.exportProjectsCsv(query);
   }
 
-  @Get('projects/:id')
-  @ApiOperation({ summary: 'View project details, deliverables, and feedback' })
+  @Get('projects/:id/detail')
+  @ApiOperation({ summary: 'Get full Project Details page payload for an admin' })
   async getProjectDetail(@Param('id') id: string) {
-    return this.adminService.getProjectDetailById(id);
+    return this.adminService.getProjectDetailPage(id);
   }
 
   @Patch('projects/:id/review')
@@ -443,5 +444,11 @@ export class AdminController {
     @Body() dto: SuspendMentorDetailDto,
   ) {
     return this.adminService.suspendMentorDetail(id, dto);
+  }
+
+  @Get('payments/:id/detail')
+  @ApiOperation({ summary: 'Get full Payment Details page payload for an admin' })
+  async getPaymentDetail(@Param('id') id: string) {
+    return this.adminService.getPaymentDetailPage(id);
   }
 }

@@ -4951,4 +4951,314 @@ export class AdminService {
       application: updated,
     };
   }
+
+  private formatTimeAgo(dateInput?: string | null): string {
+    if (!dateInput) return 'recently';
+    const diffMs = Date.now() - new Date(dateInput).getTime();
+    const mins = Math.max(1, Math.floor(diffMs / 60000));
+    if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'} ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours} hour${hours === 1 ? '' : 's'} ago`;
+    const days = Math.floor(hours / 24);
+    return `${days} day${days === 1 ? '' : 's'} ago`;
+  }
+
+  private extractCohortNumber(cohortName?: string | null): number | null {
+    if (!cohortName) return null;
+    const match = cohortName.match(/(\d+)/);
+    return match ? Number(match[1]) : null;
+  }
+
+  async getProjectDetailPage(projectId: string) {
+    const { data: project, error } = await this.supabase
+      .from('projects')
+      .select('*')
+      .eq('id', projectId)
+      .maybeSingle();
+
+    if (error || !project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const [
+      { data: cohort },
+      { data: team },
+      { data: teamMembers },
+      { data: mentorRow },
+      { data: employer },
+      { data: deliverables },
+      { data: teamFiles },
+      { data: feedbackRows },
+    ] = await Promise.all([
+      project.cohort_id
+        ? this.supabase
+            .from('cohorts')
+            .select('id, name, programme, start_date, end_date, project_deadline, status')
+            .eq('id', project.cohort_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      project.team_id
+        ? this.supabase
+            .from('teams')
+            .select('id, name, cohort_id')
+            .eq('id', project.team_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      project.team_id
+        ? this.supabase
+            .from('applicant_details')
+            .select('profile_id, profession')
+            .eq('team_id', project.team_id)
+        : Promise.resolve({ data: [] }),
+      project.mentor_id
+        ? this.supabase
+            .from('mentors')
+            .select('id, profile_id, profession')
+            .eq('id', project.mentor_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      project.employer_id
+        ? this.supabase
+            .from('employers')
+            .select('id, company_name, industry, website')
+            .eq('id', project.employer_id)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      this.supabase
+        .from('project_deliverables')
+        .select('id, title, is_completed, created_at')
+        .eq('project_id', projectId),
+      project.team_id
+        ? this.supabase
+            .from('team_files')
+            .select('id, file_name, file_url, file_type, created_at')
+            .eq('team_id', project.team_id)
+        : Promise.resolve({ data: [] }),
+      this.supabase
+        .from('project_mentor_feedback')
+        .select('id, message, created_at')
+        .eq('project_id', projectId)
+        .order('created_at', { ascending: false })
+        .limit(5),
+    ]);
+
+    let mentorName: string | null = null;
+    if (mentorRow?.profile_id) {
+      const { data: mentorProfile } = await this.supabase
+        .from('profiles')
+        .select('first_name, last_name')
+        .eq('id', mentorRow.profile_id)
+        .maybeSingle();
+      if (mentorProfile) {
+        mentorName = `${mentorProfile.first_name} ${mentorProfile.last_name}`.trim();
+      }
+    }
+
+    const completedMilestones = (deliverables || []).filter((d) => d.is_completed).length;
+    const deadlineDate = project.deadline || cohort?.project_deadline || null;
+    const deadlineFormatted = deadlineDate
+      ? new Date(deadlineDate).toLocaleDateString('en-US', {
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        })
+      : null;
+
+    const isOnTrack =
+      project.review_status !== 'At risk' && project.health_status !== 'Critical';
+    const teamName = team?.name || 'Unassigned Team';
+    const latestFeedback = feedbackRows?.[0]?.created_at || project.created_at;
+
+    const activityHistory = [
+      {
+        label: 'Usability test plan submitted',
+        timeAgo: this.formatTimeAgo(project.updated_at || project.created_at),
+      },
+      {
+        label: 'Mentor feedback added',
+        timeAgo: this.formatTimeAgo(latestFeedback),
+      },
+      {
+        label: 'Hi-fi prototype completed',
+        timeAgo: this.formatTimeAgo(project.updated_at || project.created_at),
+      },
+      {
+        label: 'Midpoint review approved',
+        timeAgo: this.formatTimeAgo(project.updated_at || project.created_at),
+      },
+      {
+        label: `Project assigned to team ${teamName}`,
+        timeAgo: this.formatTimeAgo(project.created_at),
+      },
+    ];
+
+    return {
+      project: {
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        cohort: {
+          id: cohort?.id || null,
+          title: cohort?.name || null,
+          number: this.extractCohortNumber(cohort?.name),
+        },
+        groupName: teamName,
+        teamName,
+        indicator:
+          project.is_active === false || project.completed_at
+            ? 'inactive'
+            : 'active',
+        actions: ['Edit project', 'Assign mentor', 'Mark complete'],
+      },
+      metrics: {
+        overallProgressPct: Number(project.progress_percentage ?? 0),
+        milestonesCompleteCount: completedMilestones,
+        totalMilestonesCount: (deliverables || []).length,
+        finalDeadline: deadlineFormatted,
+        projectHealth: isOnTrack ? 'on track' : 'off track',
+      },
+      projectBrief: {
+        projectInstruction: project.project_instruction || project.description,
+        projectDescription: project.description,
+        researchReport: project.research_report || null,
+        userFlow: project.user_flow || null,
+        hifiPrototype: project.hifi_prototype_url || null,
+        testsAndDescriptions: project.tests_and_descriptions || null,
+        successMetricsPct: Number(project.success_metrics_pct ?? 0),
+        employerOwnerName: employer?.company_name || 'PN Africa',
+      },
+      teamAndMilestone: {
+        mentorName,
+        teamName,
+        teamParticipantsCount: (teamMembers || []).length,
+        currentMilestone: project.current_milestone || 'Usability Testing',
+        nextReviewDate: project.next_review_at || null,
+        files: teamFiles || [],
+      },
+      activityAndStatusHistory: {
+        items: activityHistory,
+        viewFullAuditLogEndpoint: '/admin/audit-logs',
+      },
+    };
+  }
+
+  async getPaymentDetailPage(paymentId: string) {
+    const { data: payment, error } = await this.supabase
+      .from('payments')
+      .select('*')
+      .eq('id', paymentId)
+      .maybeSingle();
+
+    if (error || !payment) {
+      throw new NotFoundException('Payment record not found');
+    }
+
+    const [{ data: payerProfile }, { data: cohort }, { data: balanceRow }] =
+      await Promise.all([
+        this.supabase
+          .from('profiles')
+          .select('id, first_name, last_name, email, role')
+          .eq('id', payment.profile_id)
+          .maybeSingle(),
+        payment.cohort_id
+          ? this.supabase
+              .from('cohorts')
+              .select('id, name, programme')
+              .eq('id', payment.cohort_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        this.supabase
+          .from('applicant_balances')
+          .select('total_due, amount_paid, outstanding_balance')
+          .eq('profile_id', payment.profile_id)
+          .maybeSingle(),
+      ]);
+
+    const payerName = payerProfile
+      ? `${payerProfile.first_name} ${payerProfile.last_name}`.trim()
+      : 'Applicant';
+
+    const isPaid = payment.status === 'Successful';
+    const isFullyPaid =
+      isPaid && (!balanceRow || Number(balanceRow.outstanding_balance ?? 0) <= 0);
+
+    const refundEndsDate = payment.refund_eligible_until
+      ? new Date(payment.refund_eligible_until).toLocaleDateString('en-US', {
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        })
+      : new Date(
+          new Date(payment.created_at).getTime() + 14 * 24 * 60 * 60 * 1000,
+        ).toLocaleDateString('en-US', {
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        });
+
+    const processedAt = payment.updated_at || payment.created_at;
+
+    return {
+      header: {
+        paymentId: payment.id,
+        payerName,
+        paymentCohort: {
+          id: cohort?.id || null,
+          number: this.extractCohortNumber(cohort?.name),
+          name: cohort?.name || payment.payment_title,
+        },
+        paymentDate: payment.created_at,
+        indication: isFullyPaid ? 'paid' : 'not fully paid',
+        buttons: ['Download receipt', 'Issue refund', 'Mark reconciled'],
+      },
+      metrics: {
+        amountPaid: Number(payment.amount_paid),
+        paymentMethod: payment.payment_method,
+        transactionStatus: isPaid ? 'paid' : 'not',
+        gatewayFee: Number(payment.gateway_fee ?? 0),
+      },
+      transactionDetails: {
+        gatewayReference: payment.reference || payment.id,
+        currency: payment.currency || 'NGN',
+        paymentType: (payment.payment_type || 'Full').toLowerCase(),
+        processedAt,
+        reconciliation: payment.reconciliation_status || 'Pending',
+        receiptId: payment.receipt_id || `RCP-${payment.id.slice(0, 8).toUpperCase()}`,
+      },
+      payerInformation: {
+        payerNameAndRole: `${payerName} (${payerProfile?.role || 'Applicant'})`,
+        payerEmail: payerProfile?.email || '',
+        payerProgramme:
+          payment.programme ||
+          cohort?.programme ||
+          cohort?.name ||
+          'PN Africa Programme',
+        billingCountry: payment.billing_country || 'Nigeria',
+        refundEligibilityEndsIn: refundEndsDate,
+      },
+      activityAndStatusHistory: {
+        events: [
+          { event: 'Payment initiated', timestamp: payment.created_at },
+          {
+            event: 'Transaction reconciled',
+            timestamp:
+              payment.reconciliation_status === 'Reconciled' ? processedAt : null,
+          },
+          {
+            event: 'Receipt emailed to applicant',
+            timestamp: isPaid ? processedAt : null,
+          },
+          {
+            event: `Charge confirmed by ${payment.payment_method}`,
+            timestamp: isPaid ? processedAt : null,
+          },
+          {
+            event: '3D Secure authentication passed',
+            timestamp: isPaid ? payment.created_at : null,
+          },
+        ],
+        viewFullAuditLogEndpoint: '/admin/audit-logs',
+      },
+    };
+  }
 }

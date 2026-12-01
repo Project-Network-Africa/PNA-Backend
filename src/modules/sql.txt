@@ -1030,6 +1030,28 @@ create table if not exists public.password_reset_tokens (
 
 alter table public.password_reset_tokens enable row level security;
 
+-- Project brief, milestone & review fields
+alter table public.projects
+  add column if not exists is_active boolean not null default true,
+  add column if not exists project_instruction text,
+  add column if not exists research_report text,
+  add column if not exists user_flow text,
+  add column if not exists hifi_prototype_url text,
+  add column if not exists tests_and_descriptions text,
+  add column if not exists success_metrics_pct numeric(5,2) not null default 0.00,
+  add column if not exists current_milestone text not null default 'Usability Testing',
+  add column if not exists next_review_at timestamp with time zone;
+
+-- Payment detail fields (type, currency, gateway fee, billing country, refund window)
+alter table public.payments
+  add column if not exists currency text not null default 'NGN',
+  add column if not exists payment_type text not null default 'Full'
+    check (payment_type in ('Full', 'Half')),
+  add column if not exists gateway_fee numeric(10,2) not null default 0.00,
+  add column if not exists billing_country text not null default 'Nigeria',
+  add column if not exists receipt_id text,
+  add column if not exists refund_eligible_until timestamp with time zone;
+
 -- ==========================================
 -- MENTOR PORTAL (Availability, Ratings, Progress history, Broadcasts, Reviews, Settings)
 -- ==========================================

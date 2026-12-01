@@ -592,4 +592,35 @@ export class AuthService {
       loginUrl,
     };
   }
+
+  // src/modules/auth/auth.service.ts
+  async refreshUserState(authUser: any) {
+    const userId = authUser?.id || authUser?.sub;
+    if (!userId) {
+      throw new UnauthorizedException('Invalid or expired token.');
+    }
+
+    const { data: profile } = await this.supabase
+      .from('profiles')
+      .select('id, first_name, last_name, email, role, status, is_active, last_login_at')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (!profile) {
+      throw new NotFoundException('User profile not found.');
+    }
+
+    return {
+      refreshedAt: new Date().toISOString(),
+      user: {
+        id: profile.id,
+        email: profile.email,
+        firstName: profile.first_name,
+        lastName: profile.last_name,
+        role: profile.role,
+        status: profile.status,
+        isActive: profile.is_active,
+      },
+    };
+  }
 }

@@ -7,10 +7,13 @@ import {
   Post,
   Query,
   Res,
+  Req,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ApiOperation, ApiQuery, ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { AuthService } from './auth.service.js';
+import { JwtAuthGuard } from './guards/jwt-auth.guard.js'
 import {
   AdminEmailLoginDto,
   LoginDto,
@@ -106,5 +109,16 @@ export class AuthController {
   })
   async resetPassword(@Body() dto: ConfirmPasswordResetDto) {
     return this.authService.confirmPasswordReset(dto);
+  }
+
+  @Get('refresh')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'On-demand refresh endpoint returning latest user profile, role, and fresh session metadata',
+  })
+  async refreshCurrentSession(@Req() req: any) {
+    return this.authService.refreshUserState(req.user);
   }
 }
