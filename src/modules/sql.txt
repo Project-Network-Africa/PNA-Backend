@@ -1052,6 +1052,93 @@ alter table public.payments
   add column if not exists receipt_id text,
   add column if not exists refund_eligible_until timestamp with time zone;
 
+  
+-- ==========================================
+-- ADMIN REPORTS TABLES
+-- ==========================================
+create table if not exists public.admin_reports (
+  id uuid default uuid_generate_v4() primary key,
+  name text not null,
+  report_type text not null, -- 'cohort_outcomes' | 'revenue' | 'mentor_activity' | 'employer_pipeline' | 'custom'
+  cadence text not null default 'On-Demand', -- 'Daily' | 'Weekly' | 'On-Demand'
+  file_extension text not null default 'CSV' check (file_extension in ('CSV', 'XLSX', 'PDF', 'JSON')),
+  status text not null default 'Ready' check (status in ('Ready', 'Processing', 'Failed')),
+  filters jsonb not null default '{}'::jsonb,
+  summary_data jsonb not null default '{}'::jsonb,
+  rows_data jsonb not null default '[]'::jsonb,
+  created_by text not null default 'Admin',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.admin_reports enable row level security;
+
+create table if not exists public.admin_scheduled_reports (
+  id uuid default uuid_generate_v4() primary key,
+  name text not null,
+  report_type text not null,
+  cadence text not null default 'Weekly' check (cadence in ('Daily', 'Weekly', 'Monthly')),
+  file_extension text not null default 'CSV' check (file_extension in ('CSV', 'XLSX', 'PDF', 'JSON')),
+  recipients text[] not null default array[]::text[],
+  filters jsonb not null default '{}'::jsonb,
+  next_run_at timestamp with time zone not null,
+  is_active boolean not null default true,
+  created_by text not null default 'Admin',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.admin_scheduled_reports enable row level security;
+
+-- ==========================================
+-- ADMIN NOTIFICATIONS & BROADCAST TABLES
+-- ==========================================
+create table if not exists public.admin_notification_templates (
+  id uuid default uuid_generate_v4() primary key,
+  name text not null,
+  audience text not null default 'All users',
+  notification_type text not null default 'general',
+  subject text not null,
+  message text not null,
+  channels text[] not null default array['in-app']::text[],
+  created_by text not null default 'Admin',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.admin_notification_templates enable row level security;
+
+create table if not exists public.admin_notification_broadcasts (
+  id uuid default uuid_generate_v4() primary key,
+  name text not null,
+  audience text not null default 'All users',
+  cohort_label text not null default 'All Cohorts',
+  notification_type text not null default 'general',
+  subject text not null,
+  message text not null,
+  channels text[] not null default array['in-app']::text[], -- ['email', 'in-app', 'sms']
+  status text not null default 'Sent' check (status in ('Sent', 'Scheduled', 'Partial', 'Failed')),
+  scheduled_for timestamp with time zone,
+  total_recipients integer not null default 0,
+  delivered_count integer not null default 0,
+  failed_count integer not null default 0,
+  email_delivered_count integer not null default 0,
+  email_total_count integer not null default 0,
+  email_opened_rate_pct numeric(5,2) not null default 0.00,
+  email_failed_rate_pct numeric(5,2) not null default 0.00,
+  bounced_emails_count integer not null default 0,
+  in_app_delivered_count integer not null default 0,
+  in_app_total_count integer not null default 0,
+  in_app_read_rate_pct numeric(5,2) not null default 0.00,
+  in_app_failed_rate_pct numeric(5,2) not null default 0.00,
+  sms_delivered_count integer not null default 0,
+  sms_total_count integer not null default 0,
+  sms_read_rate_pct numeric(5,2) not null default 0.00,
+  sms_failed_rate_pct numeric(5,2) not null default 0.00,
+  invalid_phones_count integer not null default 0,
+  created_by text not null default 'Admin',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.admin_notification_broadcasts enable row level security;
+
 -- ==========================================
 -- MENTOR PORTAL (Availability, Ratings, Progress history, Broadcasts, Reviews, Settings)
 -- ==========================================

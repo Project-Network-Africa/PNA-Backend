@@ -7,7 +7,9 @@ import {
   Patch,
   Post,
   Query,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AdminService } from './admin.service.js';
 import {
@@ -65,6 +67,15 @@ import {
   AssignApplicantsMentorDto,
   RejectApplicantsDto,
 } from './dto/admin-applicant-detail.dto.js';
+import {
+  DispatchNotificationDto,
+  SaveNotificationTemplateDto,
+  CreateScheduledReportDto,
+  CustomReportBuilderDto,
+  GeneratePresetReportDto,
+} from './dto/admin-reports-notifications.dto.js'
+
+
 
 @ApiTags('Admin Portal - Dashboard')
 @Controller('admin')
@@ -450,5 +461,71 @@ export class AdminController {
   @ApiOperation({ summary: 'Get full Payment Details page payload for an admin' })
   async getPaymentDetail(@Param('id') id: string) {
     return this.adminService.getPaymentDetailPage(id);
+  }
+
+  @Get('reports')
+  @ApiOperation({ summary: 'Get Admin Reports page data, presets, history, and scheduled reports' })
+  async getReportsPage() {
+    return this.adminService.getReportsPageData();
+  }
+
+  @Post('reports/generate')
+  @ApiOperation({ summary: 'Generate a preset report (Cohort Outcomes, Revenue, Mentor Activity, Employer Pipeline)' })
+  async generatePresetReport(@Body() dto: GeneratePresetReportDto) {
+    return this.adminService.generatePresetReport(dto);
+  }
+
+  @Post('reports/custom')
+  @ApiOperation({ summary: 'Generate a custom report from Custom Report Builder' })
+  async generateCustomReport(@Body() dto: CustomReportBuilderDto) {
+    return this.adminService.generateCustomReport(dto);
+  }
+
+  @Post('reports/schedule')
+  @ApiOperation({ summary: 'Schedule a preset or custom report' })
+  async scheduleReport(@Body() dto: CreateScheduledReportDto) {
+    return this.adminService.createScheduledReport(dto);
+  }
+
+  @Get('reports/:id/download')
+  @ApiOperation({ summary: 'Download a generated report file' })
+  async downloadReport(@Param('id') id: string, @Res() res: Response) {
+    const file = await this.adminService.downloadReportFile(id);
+    (res as any).setHeader('Content-Type', file.contentType);
+    (res as any).setHeader(
+      'Content-Disposition',
+      `attachment; filename="${file.fileName}"`,
+    );
+    return (res as any).send(file.content);
+  }
+  
+  @Get('notifications')
+  @ApiOperation({ summary: 'Get Admin Notifications page metrics, compose options, templates, delivery health, and history' })
+  async getNotificationsPage() {
+    return this.adminService.getNotificationsPageData();
+  }
+
+  @Post('notifications/templates')
+  @ApiOperation({ summary: 'Save a notification message template' })
+  async saveNotificationTemplate(@Body() dto: SaveNotificationTemplateDto) {
+    return this.adminService.saveNotificationTemplate(dto);
+  }
+
+  @Post('notifications/dispatch')
+  @ApiOperation({ summary: 'Send or schedule a broadcast notification across selected channels' })
+  async dispatchNotification(@Body() dto: DispatchNotificationDto) {
+    return this.adminService.sendOrScheduleNotification(dto);
+  }
+
+  @Get('notifications/history/:id/download')
+  @ApiOperation({ summary: 'Download a message history row as CSV' })
+  async downloadBroadcastHistory(
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const file = await this.adminService.downloadBroadcastHistoryCsv(id);
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
+    return res.send(file.content);
   }
 }

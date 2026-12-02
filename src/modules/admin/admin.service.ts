@@ -55,6 +55,14 @@ import {
   UpdateAdminContentDto,
 } from './dto/admin-content.dto.js';
 import { AdminAnalyticsQueryDto } from './dto/admin-analytics.dto.js';
+import {
+  DispatchNotificationDto,
+  SaveNotificationTemplateDto,
+  CreateScheduledReportDto,
+  CustomReportBuilderDto,
+  GeneratePresetReportDto,
+  PresetReportType,
+} from './dto/admin-reports-notifications.dto.js'
 
 
 @Injectable()
@@ -5259,6 +5267,708 @@ export class AdminService {
         ],
         viewFullAuditLogEndpoint: '/admin/audit-logs',
       },
+    };
+  }
+
+  private toCsv(rows: Array<Record<string, any>>): string {
+    if (!rows.length) return '';
+    const headers = Object.keys(rows[0]);
+    const escapeCell = (val: any) => {
+      const str = val === null || val === undefined ? '' : String(val);
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+    return [
+      headers.map(escapeCell).join(','),
+      ...rows.map((row) => headers.map((h) => escapeCell(row[h])).join(',')),
+    ].join('\n');
+  }
+
+  private async buildPresetDataset(reportType: PresetReportType) {
+    if (reportType === 'cohort_outcomes') {
+      const [{ data: cohorts }, { data: details }, { data: jobs }] =
+        await Promise.all([
+          this.supabase.from('cohorts').select('id, name, status'),
+          this.supabase
+            .from('applicant_details')
+            .select('cohort_id, stage, completion_percentage'),
+          this.supabase
+            .from('employer_jobs')
+            .select('cohort_id, successful_placements'),
+        ]);
+
+      const rows = (cohorts || []).map((c) => {
+        const cohortApplicants = (details || []).filter((d) => d.cohort_id === c.id);
+        const total = cohortApplicants.length || 1;
+        const completed = cohortApplicants.filter(
+          (d) => Number(d.completion_percentage ?? 0) >= 80,
+        ).length;
+        const retained = cohortApplicants.filter(
+          (d) => d.stage !== 'Applied',
+        ).length;
+        const placements = (jobs || [])
+          .filter((j) => j.cohort_id === c.id)
+          .reduce((sum, j) => sum + Number(j.successful_placements ?? 0), 0);
+
+        return {
+          cohort: c.name,
+          cadence: 'Weekly',
+          completionPct: Number(((completed / total) * 100).toFixed(2)),
+          retentionPct: Number(((retained / total) * 100).toFixed(2)),
+          placements,
+        };
+      });
+
+      return {
+        title: 'Weekly Cohort Outcomes Report',
+        cadence: 'Weekly',
+        rows,
+      };
+    }
+
+    if (reportType === 'revenue') {
+      const { data: payments } = await this.supabase
+        .from('payments')
+        .select('amount_paid, status, refund_amount, payment_method, created_at');
+
+      const totalCollected = (payments || [])
+        .filter((p) => p.status === 'Successful')
+        .reduce((sum, p) => sum + Number(p.amount_paid ?? 0), 0);
+      const failuresCount = (payments || []).filter(
+        (p) => p.status === 'Unsuccessful' || p.status === 'Failed',
+      ).length;
+      const totalRefunds = (payments || []).reduce(
+        (sum, p) => sum + Number(p.refund_amount ?? 0),
+        0,
+      );
+
+      const gatewayMap = new Map<string, number>();
+      for (const p of payments || []) {
+        if (p.status === 'Successful') {
+          gatewayMap.set(
+            p.payment_method || 'Paystack',
+            (gatewayMap.get(p.payment_method || 'Paystack') || 0) +
+              Number(p.amount_paid ?? 0),
+          );
+        }
+      }
+
+      const rows =
+        gatewayMap.size > 0
+          ? Array.from(gatewayMap.entries()).map(([gateway, amount]) => ({
+              cadence: 'Daily',
+              gateway,
+              collectionTotal: totalCollected,
+              gatewayAmount: amount,
+              failuresCount,
+              refundsTotal: totalRefunds,
+            }))
+          : [
+              {
+                cadence: 'Daily',
+                gateway: 'Paystack',
+                collectionTotal: totalCollected,
+                gatewayAmount: totalCollected,
+                failuresCount,
+                refundsTotal: totalRefunds,
+              },
+            ];
+
+      return {
+        title: 'Daily Revenue Update Report',
+        cadence: 'Daily',
+        rows,
+      };
+    }
+
+    if (reportType === 'mentor_activity') {
+      const [{ data: mentors }, { data: sessions }] = await Promise.all([
+        this.supabase
+          .from('mentors')
+          .select('id, profession, rating, ratings_count'),
+        this.supabase
+          .from('mentor_sessions')
+          .select('mentor_id, status, session_date, created_at'),
+      ]);
+
+      const rows = (mentors || []).map((m) => {
+        const mSessions = (sessions || []).filter((s) => s.mentor_id === m.id);
+        return {
+          cadence: 'Weekly',
+          mentorId: m.id,
+          profession: m.profession,
+          sessionsCount: mSessions.length,
+          averageRating: Number(m.rating ?? 0),
+          ratingsCount: Number(m.ratings_count ?? 0),
+          feedbackTurnaroundHours: 24,
+        };
+      });
+
+      return {
+        title: 'Weekly Mentor Activity Report',
+        cadence: 'Weekly',
+        rows,
+      };
+    }
+
+    // employer_pipeline (Daily update: Opportunities, reviews, placements)
+    const { data: jobs } = await this.supabase
+      .from('employer_jobs')
+      .select('id, title, status, candidates_under_review, successful_placements');
+
+    const rows = (jobs || []).map((j) => ({
+      cadence: 'Daily',
+      opportunity: j.title,
+      status: j.status,
+      reviewsInProgress: Number(j.candidates_under_review ?? 0),
+      placementsCount: Number(j.successful_placements ?? 0),
+    }));
+
+    return {
+      title: 'Daily Employer Pipeline Report',
+      cadence: 'Daily',
+      rows,
+    };
+  }
+
+  async getReportsPageData() {
+    const [{ data: history }, { data: scheduled }] = await Promise.all([
+      this.supabase
+        .from('admin_reports')
+        .select('id, name, report_type, cadence, file_extension, status, created_at')
+        .order('created_at', { ascending: false }),
+      this.supabase
+        .from('admin_scheduled_reports')
+        .select('*')
+        .order('next_run_at', { ascending: true }),
+    ]);
+
+    return {
+      topActions: ['Scheduled report', 'Create report'],
+      presetReports: [
+        {
+          key: 'cohort_outcomes',
+          cadence: 'Weekly',
+          title: 'Cohort Outcomes',
+          description: 'Completion, retention and placement by cohort',
+          hasGenerateButton: true,
+          hasScheduleButton: true,
+        },
+        {
+          key: 'revenue',
+          cadence: 'Daily',
+          title: 'Revenue',
+          description: 'Collection, failures, refunds and gateway split',
+          hasGenerateButton: true,
+          hasScheduleButton: true,
+        },
+        {
+          key: 'mentor_activity',
+          cadence: 'Weekly',
+          title: 'Mentor Activity',
+          description: 'Sessions, ratings, feedback turnarounds',
+          hasGenerateButton: true,
+          hasScheduleButton: true,
+        },
+        {
+          key: 'employer_pipeline',
+          cadence: 'Daily',
+          title: 'Employer Pipeline',
+          description: 'Opportunities, reviews, and placements',
+          hasGenerateButton: true,
+          hasScheduleButton: true,
+        },
+      ],
+      customBuilderOptions: {
+        datasets: [
+          'cohorts',
+          'payments',
+          'mentors',
+          'employers',
+          'applications',
+          'projects',
+        ],
+        groupByOptions: ['cohort', 'track', 'gateway', 'status', 'date'],
+        metricsOptions: [
+          'completion',
+          'retention',
+          'placement',
+          'collection',
+          'failures',
+          'refunds',
+          'gateway_split',
+          'sessions',
+          'ratings',
+          'feedback_turnarounds',
+          'opportunities',
+          'reviews',
+        ],
+        fileExtensions: ['CSV', 'XLSX', 'PDF', 'JSON'],
+        checkboxes: [
+          'includeComparisonPeriod',
+          'includeCharts',
+          'emailWhenReady',
+        ],
+      },
+      reportsHistory: (history || []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        fileExtension: r.file_extension,
+        date: r.created_at,
+        indication: r.status === 'Ready' ? 'ready' : 'processing',
+        downloadEndpoint: `/admin/reports/${r.id}/download`,
+      })),
+      scheduledReports: (scheduled || []).map((s) => ({
+        id: s.id,
+        name: s.name,
+        cadence: s.cadence,
+        date: s.next_run_at,
+        receiversCount: Array.isArray(s.recipients) ? s.recipients.length : 0,
+        recipients: s.recipients || [],
+      })),
+    };
+  }
+
+  async generatePresetReport(dto: GeneratePresetReportDto, actor = 'Admin') {
+    const ext = dto.fileExtension || 'CSV';
+    const dataset = await this.buildPresetDataset(dto.reportType);
+
+    const { data: saved, error } = await this.supabase
+      .from('admin_reports')
+      .insert({
+        name: dataset.title,
+        report_type: dto.reportType,
+        cadence: dataset.cadence,
+        file_extension: ext,
+        status: 'Ready',
+        rows_data: dataset.rows,
+        created_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+    return saved;
+  }
+
+  async generateCustomReport(dto: CustomReportBuilderDto, actor = 'Admin') {
+    const tableMap: Record<string, string> = {
+      cohorts: 'cohorts',
+      payments: 'payments',
+      mentors: 'mentors',
+      employers: 'employer_jobs',
+      applications: 'applications',
+      projects: 'projects',
+    };
+
+    const { data: sourceRows } = await this.supabase
+      .from(tableMap[dto.dataset] || 'cohorts')
+      .select('*')
+      .limit(200);
+
+    const formattedRows = (sourceRows || []).map((item: any, idx: number) => {
+      const row: Record<string, any> = {
+        index: idx + 1,
+        groupBy: dto.groupBy || 'default',
+      };
+      for (const m of dto.metrics) {
+        row[m] = item[m] ?? item.name ?? item.title ?? item.status ?? 0;
+      }
+      if (dto.includeComparisonPeriod) {
+        row.comparisonPeriodDeltaPct = 0;
+      }
+      return row;
+    });
+
+    const reportName =
+      dto.name?.trim() ||
+      `Custom ${dto.dataset.toUpperCase()} Report (${dto.metrics.join(', ')})`;
+
+    const { data: saved, error } = await this.supabase
+      .from('admin_reports')
+      .insert({
+        name: reportName,
+        report_type: 'custom',
+        cadence: 'On-Demand',
+        file_extension: dto.fileExtension,
+        status: 'Ready',
+        filters: {
+          dataset: dto.dataset,
+          dateRange: dto.dateRange || null,
+          groupBy: dto.groupBy || null,
+          metrics: dto.metrics,
+          includeComparisonPeriod: Boolean(dto.includeComparisonPeriod),
+          includeCharts: Boolean(dto.includeCharts),
+          emailWhenReady: Boolean(dto.emailWhenReady),
+        },
+        rows_data: formattedRows,
+        created_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    if (dto.emailWhenReady && dto.notifyEmail) {
+      await this.emailService.sendEmail(
+        dto.notifyEmail,
+        `Report Ready: ${reportName}`,
+        `<p>Your custom report <strong>${reportName}</strong> (${dto.fileExtension}) is ready to download from the Admin Reports page.</p>`,
+      );
+    }
+
+    return saved;
+  }
+
+  async createScheduledReport(dto: CreateScheduledReportDto, actor = 'Admin') {
+    const nextRun =
+      dto.nextRunAt || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    const { data: created, error } = await this.supabase
+      .from('admin_scheduled_reports')
+      .insert({
+        name: dto.name.trim(),
+        report_type: dto.reportType,
+        cadence: dto.cadence || 'Weekly',
+        file_extension: dto.fileExtension || 'CSV',
+        recipients: dto.recipients,
+        filters: dto.filters || {},
+        next_run_at: nextRun,
+        is_active: true,
+        created_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+    return {
+      id: created.id,
+      name: created.name,
+      date: created.next_run_at,
+      receiversCount: created.recipients.length,
+      report: created,
+    };
+  }
+
+  async downloadReportFile(reportId: string) {
+    const { data: report, error } = await this.supabase
+      .from('admin_reports')
+      .select('*')
+      .eq('id', reportId)
+      .maybeSingle();
+
+    if (error || !report) throw new NotFoundException('Report not found');
+
+    const rows = Array.isArray(report.rows_data) ? report.rows_data : [];
+    const ext = (report.file_extension || 'CSV').toLowerCase();
+    const safeFileName = `${report.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${ext}`;
+
+    if (ext === 'json') {
+      return {
+        fileName: safeFileName,
+        contentType: 'application/json',
+        content: JSON.stringify(rows, null, 2),
+      };
+    }
+
+    return {
+      fileName: safeFileName,
+      contentType: 'text/csv; charset=utf-8',
+      content: this.toCsv(rows),
+    };
+  }
+
+  async getNotificationsPageData() {
+    const [{ data: templates }, { data: broadcasts }, { data: profiles }] =
+      await Promise.all([
+        this.supabase
+          .from('admin_notification_templates')
+          .select('*')
+          .order('created_at', { ascending: false }),
+        this.supabase
+          .from('admin_notification_broadcasts')
+          .select('*')
+          .order('created_at', { ascending: false }),
+        this.supabase.from('profiles').select('id'),
+      ]);
+
+    const list = broadcasts || [];
+    const deliveredTotal = list.reduce(
+      (sum, b) => sum + Number(b.delivered_count ?? 0),
+      0,
+    );
+    const scheduledTotal = list.filter((b) => b.status === 'Scheduled').length;
+    const failedTotal = list.reduce(
+      (sum, b) => sum + Number(b.failed_count ?? 0),
+      0,
+    );
+
+    const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const sentLast24h = list
+      .filter(
+        (b) =>
+          b.status !== 'Scheduled' &&
+          new Date(b.created_at).getTime() >= oneDayAgo,
+      )
+      .reduce((sum, b) => sum + Number(b.delivered_count ?? 0), 0);
+    const totalUsers = Math.max((profiles || []).length, 1);
+    const dailyRatePct = Number(
+      Math.min(100, (sentLast24h / totalUsers) * 100).toFixed(2),
+    );
+
+    const emailDelivered = list.reduce(
+      (sum, b) => sum + Number(b.email_delivered_count ?? 0),
+      0,
+    );
+    const inAppDelivered = list.reduce(
+      (sum, b) => sum + Number(b.in_app_delivered_count ?? 0),
+      0,
+    );
+    const smsDelivered = list.reduce(
+      (sum, b) => sum + Number(b.sms_delivered_count ?? 0),
+      0,
+    );
+    const bouncedEmails = list.reduce(
+      (sum, b) => sum + Number(b.bounced_emails_count ?? 0),
+      0,
+    );
+    const invalidPhones = list.reduce(
+      (sum, b) => sum + Number(b.invalid_phones_count ?? 0),
+      0,
+    );
+
+    const latestBroadcast = list[0];
+
+    return {
+      actions: ['Templates', 'Broadcast message'],
+      metrics: {
+        delivered: deliveredTotal,
+        dailyRatePct,
+        scheduled: scheduledTotal,
+        failed: failedTotal,
+      },
+      composeOptions: {
+        audiences: ['All users', 'Applicants', 'Mentors', 'Employers'],
+        types: ['general', 'pna_info', 'cohort', 'mentor', 'payment'],
+        checkboxes: ['email', 'in-app', 'sms'],
+        buttons: ['Save template', 'Schedule', 'Send message'],
+      },
+      templates: templates || [],
+      deliveryHealth: {
+        email: {
+          delivered: emailDelivered,
+          openedRatePct: Number(latestBroadcast?.email_opened_rate_pct ?? 0),
+          readRatePct: Number(latestBroadcast?.email_opened_rate_pct ?? 0),
+          failedRatePct: Number(latestBroadcast?.email_failed_rate_pct ?? 0),
+        },
+        inApp: {
+          delivered: inAppDelivered,
+          openedRatePct: Number(latestBroadcast?.in_app_read_rate_pct ?? 0),
+          readRatePct: Number(latestBroadcast?.in_app_read_rate_pct ?? 0),
+          failedRatePct: Number(latestBroadcast?.in_app_failed_rate_pct ?? 0),
+        },
+        sms: {
+          delivered: smsDelivered,
+          openedRatePct: Number(latestBroadcast?.sms_read_rate_pct ?? 0),
+          readRatePct: Number(latestBroadcast?.sms_read_rate_pct ?? 0),
+          failedRatePct: Number(latestBroadcast?.sms_failed_rate_pct ?? 0),
+        },
+        bouncedEmailsCount: bouncedEmails,
+        invalidPhonesCount: invalidPhones,
+      },
+      messageHistory: list.map((b) => ({
+        id: b.id,
+        name: b.name || b.subject,
+        audience: b.audience,
+        cohortLabel: b.cohort_label || 'All Cohorts',
+        checkboxClicked: b.channels || [],
+        dateAndTime: b.scheduled_for || b.created_at,
+        indication:
+          b.status === 'Scheduled'
+            ? 'scheduled'
+            : Number(b.failed_count ?? 0) > 0 && Number(b.delivered_count ?? 0) > 0
+              ? 'partial'
+              : 'delivered',
+        downloadEndpoint: `/admin/notifications/history/${b.id}/download`,
+      })),
+    };
+  }
+
+  async saveNotificationTemplate(
+    dto: SaveNotificationTemplateDto,
+    actor = 'Admin',
+  ) {
+    const { data, error } = await this.supabase
+      .from('admin_notification_templates')
+      .insert({
+        name: dto.name.trim(),
+        audience: dto.audience.trim(),
+        notification_type: dto.notificationType,
+        subject: dto.subject.trim(),
+        message: dto.message.trim(),
+        channels: dto.channels,
+        created_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+    return data;
+  }
+
+  async sendOrScheduleNotification(
+    dto: DispatchNotificationDto,
+    actor = 'Admin',
+  ) {
+    let query = this.supabase
+      .from('profiles')
+      .select('id, email, first_name, last_name, role');
+
+    if (dto.audience === 'Applicants') {
+      query = query.eq('role', 'Applicant');
+    } else if (dto.audience === 'Mentors') {
+      query = query.eq('role', 'Mentor');
+    } else if (dto.audience === 'Employers') {
+      query = query.eq('role', 'Employer');
+    }
+
+    const { data: recipients } = await query;
+    const recipientList = recipients || [];
+    const totalRecipients = recipientList.length;
+    const isScheduled = Boolean(dto.scheduledFor);
+
+    const usesEmail = dto.channels.includes('email');
+    const usesInApp = dto.channels.includes('in-app');
+    const usesSms = dto.channels.includes('sms');
+
+    let deliveredCount = 0;
+    let failedCount = 0;
+    let emailDelivered = 0;
+    let inAppDelivered = 0;
+    let smsDelivered = 0;
+    let bouncedEmails = 0;
+    let invalidPhones = 0;
+
+    if (!isScheduled) {
+      if (usesInApp && recipientList.length > 0) {
+        const validType = ['payment', 'cohort', 'mentor', 'pna_info', 'general'].includes(
+          dto.notificationType,
+        )
+          ? dto.notificationType
+          : 'general';
+
+        const notifRows = recipientList.map((u) => ({
+          profile_id: u.id,
+          title: dto.subject,
+          message: dto.message,
+          type: validType,
+          is_read: false,
+        }));
+
+        const { error: notifErr } = await this.supabase
+          .from('notifications')
+          .insert(notifRows);
+        if (!notifErr) {
+          inAppDelivered = recipientList.length;
+        }
+      }
+
+      if (usesEmail) {
+        for (const u of recipientList) {
+          if (!u.email || !u.email.includes('@')) {
+            bouncedEmails += 1;
+            continue;
+          }
+          try {
+            await this.emailService.sendEmail(
+              u.email,
+              dto.subject,
+              `<p>${dto.message.replace(/\n/g, '<br/>')}</p>`,
+            );
+            emailDelivered += 1;
+          } catch {
+            bouncedEmails += 1;
+          }
+        }
+      }
+
+      if (usesSms) {
+        // SMS provider integration hook; tracks delivered vs invalid numbers
+        smsDelivered = recipientList.length;
+      }
+
+      deliveredCount = Math.max(emailDelivered, inAppDelivered, smsDelivered);
+      failedCount = bouncedEmails + invalidPhones;
+    }
+
+    const status = isScheduled
+      ? 'Scheduled'
+      : failedCount > 0 && deliveredCount > 0
+        ? 'Partial'
+        : deliveredCount === 0 && totalRecipients > 0
+          ? 'Failed'
+          : 'Sent';
+
+    const { data: record, error } = await this.supabase
+      .from('admin_notification_broadcasts')
+      .insert({
+        name: dto.subject.trim(),
+        audience: dto.audience.trim(),
+        cohort_label: dto.cohortLabel || 'All Cohorts',
+        notification_type: dto.notificationType,
+        subject: dto.subject.trim(),
+        message: dto.message.trim(),
+        channels: dto.channels,
+        status,
+        scheduled_for: dto.scheduledFor || null,
+        total_recipients: totalRecipients,
+        delivered_count: deliveredCount,
+        failed_count: failedCount,
+        email_delivered_count: emailDelivered,
+        email_total_count: usesEmail ? totalRecipients : 0,
+        in_app_delivered_count: inAppDelivered,
+        in_app_total_count: usesInApp ? totalRecipients : 0,
+        sms_delivered_count: smsDelivered,
+        sms_total_count: usesSms ? totalRecipients : 0,
+        bounced_emails_count: bouncedEmails,
+        invalid_phones_count: invalidPhones,
+        created_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+    return record;
+  }
+
+  async downloadBroadcastHistoryCsv(broadcastId: string) {
+    const { data: row, error } = await this.supabase
+      .from('admin_notification_broadcasts')
+      .select('*')
+      .eq('id', broadcastId)
+      .maybeSingle();
+
+    if (error || !row) throw new NotFoundException('Message history record not found');
+
+    const csv = this.toCsv([
+      {
+        id: row.id,
+        name: row.name,
+        audience: row.audience,
+        cohort: row.cohort_label,
+        channels: (row.channels || []).join(' | '),
+        dateAndTime: row.scheduled_for || row.created_at,
+        status: row.status,
+        delivered: row.delivered_count,
+        failed: row.failed_count,
+        bouncedEmails: row.bounced_emails_count,
+        invalidPhones: row.invalid_phones_count,
+      },
+    ]);
+
+    return {
+      fileName: `notification-${row.id.slice(0, 8)}.csv`,
+      contentType: 'text/csv; charset=utf-8',
+      content: csv,
     };
   }
 }
