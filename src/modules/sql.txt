@@ -1238,3 +1238,101 @@ alter table public.mentors
 alter table public.learning_resources
   add column if not exists audience text not null default 'applicant' check (audience in ('applicant', 'mentor')),
   add column if not exists category text not null default 'General';
+
+
+-- ==========================================
+-- PLATFORM SETTINGS TABLE
+-- ==========================================
+create table if not exists public.platform_settings (
+  id text primary key default 'default',
+  active_section text not null default 'General',
+  platform_name text not null default 'PN Africa',
+  primary_brand_color text not null default '#0F172A',
+  manual_bank_transfer_enabled boolean not null default true,
+  payment_methods_connected boolean not null default true,
+  payment_mode text not null default 'Live',
+  refund_approval_mode text not null default 'Manual Admin Approval',
+  automatic_payment_receipts boolean not null default true,
+  email_templates_count integer not null default 8,
+  application_reminders_enabled boolean not null default true,
+  mentor_reminders_enabled boolean not null default true,
+  employer_updates_enabled boolean not null default true,
+  sms_delivery_enabled boolean not null default false,
+  two_factor_required_for_admins boolean not null default true,
+  session_timeout_minutes integer not null default 60,
+  audit_log_retention_months integer not null default 12,
+  data_requests_exported_count integer not null default 0,
+  data_requests_deleted_count integer not null default 0,
+  privacy_policy_last_updated timestamp with time zone default timezone('utc'::text, now()),
+  maintenance_mode_enabled boolean not null default false,
+  updated_by text not null default 'Admin',
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.platform_settings enable row level security;
+
+insert into public.platform_settings (id)
+values ('default')
+on conflict (id) do nothing;
+
+-- ==========================================
+-- USER DETAILS SECURITY & ACTIVITY COLUMNS
+-- ==========================================
+alter table public.profiles
+  add column if not exists phone_number text,
+  add column if not exists location text,
+  add column if not exists email_verified boolean not null default true,
+  add column if not exists phone_verified boolean not null default false,
+  add column if not exists registration_source text not null default 'Applicant Form',
+  add column if not exists last_password_change_at timestamp with time zone default timezone('utc'::text, now()),
+  add column if not exists active_sessions_count integer not null default 1,
+  add column if not exists two_factor_enabled boolean not null default false,
+  add column if not exists two_factor_method text, -- e.g. 'Authenticator App', 'Email OTP', 'SMS'
+  add column if not exists access_type text not null default 'Standard',
+  add column if not exists active_security_warnings text[] not null default array[]::text[],
+  add column if not exists last_device text not null default 'Desktop Browser',
+  add column if not exists admin_notes text;
+
+create table if not exists public.user_activity_logs (
+  id uuid default uuid_generate_v4() primary key,
+  profile_id uuid references public.profiles(id) on delete cascade not null,
+  action_label text not null,
+  location text,
+  device text,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.user_activity_logs enable row level security;
+
+-- ==========================================
+-- COHORT DETAILS, FEES & FEE HISTORY
+-- ==========================================
+alter table public.cohorts
+  add column if not exists application_deadline timestamp with time zone,
+  add column if not exists programme_lead text,
+  add column if not exists lead_mentor_id uuid references public.mentors(id) on delete set null,
+  add column if not exists current_phase text not null default 'Active Learning',
+  add column if not exists attendance_average_pct numeric(5,2) not null default 0.00,
+  add column if not exists employer_sponsored_projects_count integer not null default 0,
+  add column if not exists next_milestone_review_date timestamp with time zone,
+  add column if not exists final_showcase_date timestamp with time zone,
+  add column if not exists early_bird_fee numeric(10,2),
+  add column if not exists early_bird_deadline timestamp with time zone,
+  add column if not exists fee_active boolean not null default true,
+  add column if not exists application_deposit numeric(10,2) not null default 0.00,
+  add column if not exists instalment_plan text not null default 'Full Payment',
+  add column if not exists applies_to text not null default 'New applications only',
+  add column if not exists effective_since timestamp with time zone default timezone('utc'::text, now());
+
+create table if not exists public.cohort_fee_history (
+  id uuid default uuid_generate_v4() primary key,
+  cohort_id uuid references public.cohorts(id) on delete cascade not null,
+  effective_date timestamp with time zone not null default timezone('utc'::text, now()),
+  fee numeric(10,2) not null,
+  application_policy text not null default 'New applications only',
+  changed_by text not null default 'Admin',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.cohort_fee_history enable row level security;

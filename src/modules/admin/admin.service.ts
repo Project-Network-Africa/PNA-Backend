@@ -63,6 +63,14 @@ import {
   GeneratePresetReportDto,
   PresetReportType,
 } from './dto/admin-reports-notifications.dto.js'
+import {
+  UpdateCohortFeeDto,
+  CohortAnnouncementDto,
+  UpdateCohortDetailsDto,
+  UpdatePlatformSettingsDto,
+  UserAdminActionDto,
+  CreateCohortDetailsDto,
+} from './dto/admin-settings-users-cohorts.dto.js'
 
 
 @Injectable()
@@ -5970,5 +5978,725 @@ export class AdminService {
       contentType: 'text/csv; charset=utf-8',
       content: csv,
     };
+  }
+
+  private formatAccountAge(createdAt: string | Date) {
+    const start = new Date(createdAt).getTime();
+    const now = Date.now();
+    const diffMs = Math.max(0, now - start);
+    const days = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+    const months = Math.floor(days / 30);
+    const years = Math.floor(days / 365);
+    return { days, months, years };
+  }
+
+  // ==========================================
+  // 1. PLATFORM SETTINGS PAGE
+  // ==========================================
+  async getPlatformSettingsPage() {
+    const [
+      { data: settingsRow },
+      { data: profiles },
+      { data: cohorts },
+      { data: cmsRows },
+    ] = await Promise.all([
+      this.supabase
+        .from('platform_settings')
+        .select('*')
+        .eq('id', 'default')
+        .maybeSingle(),
+      this.supabase.from('profiles').select('id, role'),
+      this.supabase.from('cohorts').select('id'),
+      this.supabase
+        .from('cms_contents')
+        .select('published_at, updated_at')
+        .order('updated_at', { ascending: false })
+        .limit(1),
+    ]);
+
+    const s = settingsRow || ({} as any);
+    const allProfiles = profiles || [];
+    const adminsCount = allProfiles.filter((p) => p.role === 'Admin').length;
+    const mentorsCount = allProfiles.filter((p) => p.role === 'Mentor').length;
+    const employersCount = allProfiles.filter((p) => p.role === 'Employer').length;
+
+    const latestCms = cmsRows?.[0];
+
+    return {
+      sections: [
+        'General',
+        'User & Access',
+        'Programmes',
+        'Payments',
+        'Messaging',
+        'Security',
+      ],
+      activeSection: s.active_section || 'General',
+      general: {
+        brandingAndProgrammes: {
+          platformName: {
+            value: s.platform_name || 'PN Africa',
+            hasEditButton: true,
+          },
+          primaryBrandColor: {
+            value: s.primary_brand_color || '#0F172A',
+            hasEditButton: true,
+          },
+          programmeCatalogue: {
+            hasManageButton: true,
+          },
+          applicationCycles: {
+            hasManageButton: true,
+          },
+          publicWebsiteContent: {
+            buttonLabel: 'Open cms',
+            lastPublishedDate:
+              latestCms?.published_at || latestCms?.updated_at || null,
+          },
+        },
+        adminAccountsAndPermission: {
+          admins: {
+            accountsCount: adminsCount,
+            accessLevel: 'Full Admin Access',
+            hasManageButton: true,
+          },
+          programmeManager: {
+            hasManageButton: true,
+            accountsCount: mentorsCount,
+            cohortsCount: (cohorts || []).length,
+            usersCount: allProfiles.length,
+            contentCount: 0,
+          },
+          support: {
+            hasManageButton: true,
+            accountsCount: 0,
+            readOnlyAccess: true,
+            ticketActionsEnabled: true,
+          },
+          employerManager: {
+            accountsCount: employersCount,
+            hasManageButton: true,
+          },
+        },
+        paymentConfiguration: {
+          paymentMethods: {
+            connected: s.payment_methods_connected ?? true,
+            mode: s.payment_mode || 'Live',
+          },
+          manualBankTransfer: {
+            configured: true,
+            enabled: s.manual_bank_transfer_enabled ?? true,
+          },
+          refundApproval: {
+            mode: s.refund_approval_mode || 'Manual Admin Approval',
+            hasEditButton: true,
+          },
+          paymentReceipts: {
+            automaticEmailEnabled: s.automatic_payment_receipts ?? true,
+            hasEditButton: true,
+          },
+        },
+        messagingAndNotification: {
+          emailTemplates: {
+            count: s.email_templates_count ?? 8,
+            hasManageButton: true,
+          },
+          applicationReminders: {
+            enabled: s.application_reminders_enabled ?? true,
+            hasEditButton: true,
+          },
+          mentorReminders: {
+            enabled: s.mentor_reminders_enabled ?? true,
+            hasEditButton: true,
+          },
+          employerUpdates: {
+            enabled: s.employer_updates_enabled ?? true,
+            hasEditButton: true,
+          },
+          smsDelivery: {
+            enabled: s.sms_delivery_enabled ?? false,
+            statusLabel: s.sms_delivery_enabled ? 'Enabled' : 'Disabled',
+            hasEnableButton: true,
+          },
+        },
+        securityAndCompliance: {
+          twoFactorAuthentication: {
+            active: true,
+            requiredForAdmins: s.two_factor_required_for_admins ?? true,
+          },
+          sessionTimeout: {
+            minutes: s.session_timeout_minutes ?? 60,
+            hasEditButton: true,
+          },
+          auditLogRetention: {
+            months: s.audit_log_retention_months ?? 12,
+            hasViewLogButton: true,
+          },
+          dataRequest: {
+            exportedCount: s.data_requests_exported_count ?? 0,
+            deletedCount: s.data_requests_deleted_count ?? 0,
+            hasReviewButton: true,
+          },
+          privacyPolicy: {
+            lastUpdated: s.privacy_policy_last_updated || null,
+            hasManageButton: true,
+          },
+        },
+        dangerZone: {
+          maintenanceModeEnabled: s.maintenance_mode_enabled ?? false,
+          hasEnableMaintenanceButton: true,
+          hasExportAuditLogButton: true,
+        },
+      },
+    };
+  }
+
+  async updatePlatformSettings(dto: UpdatePlatformSettingsDto, actor = 'Admin') {
+    const payload: Record<string, any> = {
+      updated_by: actor,
+      updated_at: new Date().toISOString(),
+    };
+
+    if (dto.activeSection !== undefined) payload.active_section = dto.activeSection;
+    if (dto.platformName !== undefined) payload.platform_name = dto.platformName;
+    if (dto.primaryBrandColor !== undefined)
+      payload.primary_brand_color = dto.primaryBrandColor;
+    if (dto.manualBankTransferEnabled !== undefined)
+      payload.manual_bank_transfer_enabled = dto.manualBankTransferEnabled;
+    if (dto.paymentMethodsConnected !== undefined)
+      payload.payment_methods_connected = dto.paymentMethodsConnected;
+    if (dto.paymentMode !== undefined) payload.payment_mode = dto.paymentMode;
+    if (dto.refundApprovalMode !== undefined)
+      payload.refund_approval_mode = dto.refundApprovalMode;
+    if (dto.automaticPaymentReceipts !== undefined)
+      payload.automatic_payment_receipts = dto.automaticPaymentReceipts;
+    if (dto.emailTemplatesCount !== undefined)
+      payload.email_templates_count = dto.emailTemplatesCount;
+    if (dto.applicationRemindersEnabled !== undefined)
+      payload.application_reminders_enabled = dto.applicationRemindersEnabled;
+    if (dto.mentorRemindersEnabled !== undefined)
+      payload.mentor_reminders_enabled = dto.mentorRemindersEnabled;
+    if (dto.employerUpdatesEnabled !== undefined)
+      payload.employer_updates_enabled = dto.employerUpdatesEnabled;
+    if (dto.smsDeliveryEnabled !== undefined)
+      payload.sms_delivery_enabled = dto.smsDeliveryEnabled;
+    if (dto.twoFactorRequiredForAdmins !== undefined)
+      payload.two_factor_required_for_admins = dto.twoFactorRequiredForAdmins;
+    if (dto.sessionTimeoutMinutes !== undefined)
+      payload.session_timeout_minutes = dto.sessionTimeoutMinutes;
+    if (dto.auditLogRetentionMonths !== undefined)
+      payload.audit_log_retention_months = dto.auditLogRetentionMonths;
+    if (dto.maintenanceModeEnabled !== undefined)
+      payload.maintenance_mode_enabled = dto.maintenanceModeEnabled;
+
+    const { data, error } = await this.supabase
+      .from('platform_settings')
+      .upsert({ id: 'default', ...payload })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+    return data;
+  }
+
+  async exportAuditLogsCsv() {
+    const { data: logs } = await this.supabase
+      .from('admin_audit_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    const rows = (logs || []).map((l) => ({
+      id: l.id,
+      actor: l.actor_name,
+      actionType: l.action_type,
+      description: l.description,
+      createdAt: l.created_at,
+    }));
+
+    return {
+      fileName: 'pnafrica-audit-logs.csv',
+      contentType: 'text/csv; charset=utf-8',
+      content: this.toCsv(rows),
+    };
+  }
+
+  // ==========================================
+  // 2. USER DETAILS PAGE
+  // ==========================================
+  async getUserDetailsPage(userId: string) {
+    const [
+      { data: profile, error },
+      { data: applicantDetails },
+      { data: activityLogs },
+    ] = await Promise.all([
+      this.supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
+      this.supabase
+        .from('applicant_details')
+        .select('*, cohorts(name, start_date)')
+        .eq('profile_id', userId)
+        .maybeSingle(),
+      this.supabase
+        .from('user_activity_logs')
+        .select('*')
+        .eq('profile_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(50),
+    ]);
+
+    if (error || !profile) throw new NotFoundException('User not found');
+
+    const fullName =
+      `${profile.first_name || ''} ${profile.last_name || ''}`.trim() ||
+      profile.email;
+    const isActive =
+      profile.is_active !== false && (profile.status || 'Active') === 'Active';
+
+    const history = (activityLogs || []).map((a) => ({
+      id: a.id,
+      action: a.action_label,
+      location: a.location || profile.location || 'N/A',
+      device: a.device || profile.last_device || 'N/A',
+      timeAgo: this.formatTimeAgo(a.created_at),
+      createdAt: a.created_at,
+    }));
+
+    if (applicantDetails?.cohorts?.name) {
+      history.push({
+        id: `cohort-${applicantDetails.id}`,
+        action: `Joined cohort (${applicantDetails.cohorts.name})`,
+        location: profile.location || 'N/A',
+        device: profile.last_device || 'N/A',
+        timeAgo: this.formatTimeAgo(
+          applicantDetails.cohort_match_at || applicantDetails.created_at,
+        ),
+        createdAt:
+          applicantDetails.cohort_match_at || applicantDetails.created_at,
+      });
+    }
+
+    return {
+      user: {
+        id: profile.id,
+        name: fullName,
+        email: profile.email,
+        role: profile.role, // Applicant | Mentor | Employer | Admin
+        joinedDate: profile.created_at,
+        isActive,
+        status: isActive ? 'Active' : profile.status || 'Suspended',
+        actions: ['Reset password', 'Change role', 'Suspend account'],
+      },
+      metrics: {
+        accountAge: this.formatAccountAge(profile.created_at),
+        lastLogin: profile.last_login_at || profile.updated_at,
+        activeSessions: profile.active_sessions_count ?? 1,
+        twoFactorAuthEnabled: Boolean(profile.two_factor_enabled),
+      },
+      accountInformation: {
+        userId: profile.id,
+        location: profile.location || applicantDetails?.location || 'N/A',
+        emailVerified: profile.email_verified ?? true,
+        phoneVerified: profile.phone_verified ?? false,
+        registrationSource: profile.registration_source || 'Applicant Form',
+        lastPasswordChange:
+          profile.last_password_change_at || profile.created_at,
+      },
+      permissionAndSecurity: {
+        role: profile.role,
+        accessType: profile.access_type || 'Standard',
+        twoFactorMethod: profile.two_factor_enabled
+          ? profile.two_factor_method || 'Authenticator App'
+          : 'Not Enabled',
+        activeSecurityWarnings: profile.active_security_warnings || [],
+        lastDeviceLoggedInWith: profile.last_device || 'Desktop Browser',
+        adminNotes: profile.admin_notes || '',
+      },
+      activityAndStatusHistory: history,
+    };
+  }
+
+  async performUserAction(userId: string, dto: UserAdminActionDto, actor = 'Admin') {
+    const { data: existing, error } = await this.supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (error || !existing) throw new NotFoundException('User not found');
+
+    const updates: Record<string, any> = {
+      updated_at: new Date().toISOString(),
+    };
+    let activityLabel = '';
+
+    if (dto.action === 'reset_password') {
+      updates.last_password_change_at = new Date().toISOString();
+      activityLabel = 'Password reset triggered by admin';
+    } else if (dto.action === 'change_role') {
+      if (!dto.role) {
+        throw new BadRequestException('role is required for change_role action');
+      }
+      updates.role = dto.role;
+      activityLabel = `Role changed to ${dto.role}`;
+    } else if (dto.action === 'suspend_account') {
+      updates.is_active = false;
+      updates.status = 'Suspended';
+      activityLabel = 'Account suspended by admin';
+    } else if (dto.action === 'activate_account') {
+      updates.is_active = true;
+      updates.status = 'Active';
+      activityLabel = 'Account reactivated by admin';
+    } else if (dto.action === 'update_notes') {
+      updates.admin_notes = dto.adminNotes ?? '';
+      activityLabel = 'Admin notes updated';
+    }
+
+    const { data: updated, error: updateErr } = await this.supabase
+      .from('profiles')
+      .update(updates)
+      .eq('id', userId)
+      .select()
+      .single();
+
+    if (updateErr) throw new BadRequestException(updateErr.message);
+
+    await this.supabase.from('user_activity_logs').insert({
+      profile_id: userId,
+      action_label: `${activityLabel} (by ${actor})`,
+      location: existing.location || 'System',
+      device: existing.last_device || 'Admin Portal',
+    });
+
+    return updated;
+  }
+
+  // ==========================================
+  // 3. COHORT DETAILS & CREATE COHORT PAGE
+  // ==========================================
+  async createCohortWithDetails(dto: CreateCohortDetailsDto, actor = 'Admin') {
+    const fee = Number(dto.feeAmount ?? 45000);
+    const { data: created, error } = await this.supabase
+      .from('cohorts')
+      .insert({
+        name: dto.name.trim(),
+        programme: dto.programme.trim(),
+        start_date: dto.startDate,
+        end_date: dto.endDate,
+        project_deadline: dto.endDate,
+        application_deadline: dto.applicationDeadline || dto.startDate,
+        max_capacity: dto.maxCapacity,
+        lead_mentor_id: dto.leadMentorId || null,
+        programme_lead: dto.programmeLead || null,
+        status: dto.status || 'Active',
+        fee_amount: fee,
+        fee_active: true,
+        applies_to: 'New applications only',
+        effective_since: new Date().toISOString(),
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    await this.supabase.from('cohort_fee_history').insert({
+      cohort_id: created.id,
+      effective_date: new Date().toISOString(),
+      fee,
+      application_policy: 'New applications only',
+      changed_by: actor,
+    });
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: created.id,
+      actor_name: actor,
+      action_type: 'COHORT_CREATED',
+      description: `Created cohort "${created.name}" (${created.programme})`,
+    });
+
+    return created;
+  }
+
+  async getCohortDetailsPage(cohortId: string) {
+    const [
+      { data: cohort, error },
+      { data: learners },
+      { data: mentors },
+      { data: teams },
+      { data: modules },
+      { data: feeHistory },
+      { data: auditLogs },
+    ] = await Promise.all([
+      this.supabase.from('cohorts').select('*').eq('id', cohortId).maybeSingle(),
+      this.supabase
+        .from('applicant_details')
+        .select('id, mentor_id, completion_percentage, stage')
+        .eq('cohort_id', cohortId),
+      this.supabase
+        .from('mentors')
+        .select('id, profession, profiles(first_name, last_name)'),
+      this.supabase.from('teams').select('id, name').eq('cohort_id', cohortId),
+      this.supabase
+        .from('curriculum_modules')
+        .select('id, title, status')
+        .eq('cohort_id', cohortId),
+      this.supabase
+        .from('cohort_fee_history')
+        .select('*')
+        .eq('cohort_id', cohortId)
+        .order('effective_date', { ascending: false }),
+      this.supabase
+        .from('admin_audit_logs')
+        .select('*')
+        .eq('cohort_id', cohortId)
+        .order('created_at', { ascending: false })
+        .limit(30),
+    ]);
+
+    if (error || !cohort) throw new NotFoundException('Cohort not found');
+
+    const startMs = new Date(cohort.start_date).getTime();
+    const endMs = new Date(cohort.end_date).getTime();
+    const durationWeeks = Math.max(
+      1,
+      Math.round((endMs - startMs) / (1000 * 60 * 60 * 24 * 7)),
+    );
+    const elapsedWeeks = Math.min(
+      durationWeeks,
+      Math.max(1, Math.ceil((Date.now() - startMs) / (1000 * 60 * 60 * 24 * 7))),
+    );
+
+    const learnerList = learners || [];
+    const enrolledCount = learnerList.length;
+    const assignedMentorIds = new Set(
+      learnerList.map((l) => l.mentor_id).filter(Boolean),
+    );
+    const avgCompletionPct =
+      enrolledCount > 0
+        ? Number(
+            (
+              learnerList.reduce(
+                (sum, l) => sum + Number(l.completion_percentage ?? 0),
+                0,
+              ) / enrolledCount
+            ).toFixed(2),
+          )
+        : 0;
+
+    const onTrackCount = learnerList.filter(
+      (l) => Number(l.completion_percentage ?? 0) >= 50,
+    ).length;
+    const atRiskCount = Math.max(0, enrolledCount - onTrackCount);
+
+    const mentorNames = (mentors || [])
+      .filter((m: any) => assignedMentorIds.has(m.id))
+      .map((m: any) => {
+        const p = Array.isArray(m.profiles) ? m.profiles[0] : m.profiles;
+        return p ? `${p.first_name} ${p.last_name}` : m.profession;
+      });
+
+    const moduleList = modules || [];
+    const completedModulesCount = moduleList.filter(
+      (m) => m.status === 'Completed',
+    ).length;
+
+    return {
+      cohort: {
+        id: cohort.id,
+        name: cohort.name,
+        programme: cohort.programme,
+        startDate: cohort.start_date,
+        endDate: cohort.end_date,
+        durationWeeks,
+        status: cohort.status,
+        currentCohortWeek: `Week ${elapsedWeeks}`,
+        buttons: ['Edit cohort', 'Send announcement', 'Close cohort'],
+      },
+      metrics: {
+        learnersEnrolled: enrolledCount,
+        mentorsAssigned: assignedMentorIds.size,
+        projectTeams: (teams || []).length,
+        averageCompletionPct: avgCompletionPct,
+      },
+      configuration: {
+        applicationDeadline: cohort.application_deadline || cohort.start_date,
+        programmeLead: cohort.programme_lead || 'Unassigned',
+        currentPhase: cohort.current_phase || 'Active Learning',
+        learnersOnTrack: onTrackCount,
+        learnersAtRisk: atRiskCount,
+        attendanceAveragePct: Number(cohort.attendance_average_pct ?? 0),
+      },
+      mentorsAndCurriculum: {
+        mentors: mentorNames,
+        curriculumModulesTotal: moduleList.length,
+        curriculumModulesCompleted: completedModulesCount,
+        employerSponsoredProjectsActive: Number(
+          cohort.employer_sponsored_projects_count ?? 0,
+        ),
+        nextMilestoneReviewDate: cohort.next_milestone_review_date || null,
+        finalShowcaseDate: cohort.final_showcase_date || null,
+      },
+      feesAndPayment: {
+        hasEditFeeButton: true,
+        earlyBirdFee:
+          cohort.early_bird_fee !== null && cohort.early_bird_fee !== undefined
+            ? Number(cohort.early_bird_fee)
+            : null,
+        earlyBirdDeadline: cohort.early_bird_deadline || null,
+        currentFee: Number(cohort.fee_amount ?? 0),
+        feeStatus: cohort.fee_active !== false ? 'active' : 'inactive',
+        applicationDeposit: Number(cohort.application_deposit ?? 0),
+        instalmentPlan: cohort.instalment_plan || 'Full Payment',
+        appliesTo: cohort.applies_to || 'New applications only',
+        effectiveSince: cohort.effective_since || cohort.created_at,
+        feeHistory: (feeHistory || []).map((f) => ({
+          id: f.id,
+          effectiveDate: f.effective_date,
+          fee: Number(f.fee),
+          applicationPolicy: f.application_policy,
+          changedBy: f.changed_by,
+        })),
+        hasViewFullAuditLogButton: true,
+      },
+      activityAndStatusHistory: {
+        items: (auditLogs || []).map((log) => ({
+          id: log.id,
+          description: log.description,
+          actor: log.actor_name,
+          createdAt: log.created_at,
+        })),
+        hasViewFullAuditLogButton: true,
+      },
+    };
+  }
+
+  async updateCohortDetails(
+    cohortId: string,
+    dto: UpdateCohortDetailsDto,
+    actor = 'Admin',
+  ) {
+    const updates: Record<string, any> = {};
+    if (dto.name !== undefined) updates.name = dto.name;
+    if (dto.programmeLead !== undefined) updates.programme_lead = dto.programmeLead;
+    if (dto.currentPhase !== undefined) updates.current_phase = dto.currentPhase;
+    if (dto.applicationDeadline !== undefined)
+      updates.application_deadline = dto.applicationDeadline;
+    if (dto.nextMilestoneReviewDate !== undefined)
+      updates.next_milestone_review_date = dto.nextMilestoneReviewDate;
+    if (dto.finalShowcaseDate !== undefined)
+      updates.final_showcase_date = dto.finalShowcaseDate;
+    if (dto.status !== undefined) updates.status = dto.status;
+
+    const { data, error } = await this.supabase
+      .from('cohorts')
+      .update(updates)
+      .eq('id', cohortId)
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: cohortId,
+      actor_name: actor,
+      action_type: 'COHORT_CREATED',
+      description: `Updated cohort settings for "${data.name}"`,
+    });
+
+    return data;
+  }
+
+  async closeCohort(cohortId: string, actor = 'Admin') {
+    const { data, error } = await this.supabase
+      .from('cohorts')
+      .update({ status: 'Completed' })
+      .eq('id', cohortId)
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: cohortId,
+      actor_name: actor,
+      action_type: 'COHORT_CREATED',
+      description: `Closed cohort "${data.name}"`,
+    });
+
+    return data;
+  }
+
+  async sendCohortAnnouncement(
+    cohortId: string,
+    dto: CohortAnnouncementDto,
+    actor = 'Admin',
+  ) {
+    const { data: learners } = await this.supabase
+      .from('applicant_details')
+      .select('profile_id')
+      .eq('cohort_id', cohortId);
+
+    const profileIds = (learners || []).map((l) => l.profile_id).filter(Boolean);
+    if (profileIds.length > 0) {
+      await this.supabase.from('notifications').insert(
+        profileIds.map((pid) => ({
+          profile_id: pid,
+          title: dto.title,
+          message: dto.message,
+          type: 'cohort',
+          is_read: false,
+        })),
+      );
+    }
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: cohortId,
+      actor_name: actor,
+      action_type: 'COHORT_CREATED',
+      description: `Sent cohort announcement: "${dto.title}" to ${profileIds.length} learners`,
+    });
+
+    return { sentToCount: profileIds.length };
+  }
+
+  async updateCohortFee(
+    cohortId: string,
+    dto: UpdateCohortFeeDto,
+    actor = 'Admin',
+  ) {
+    const now = new Date().toISOString();
+    const policy = dto.appliesTo || 'New applications only';
+
+    const updates: Record<string, any> = {
+      fee_amount: dto.feeAmount,
+      effective_since: now,
+      applies_to: policy,
+    };
+    if (dto.earlyBirdFee !== undefined) updates.early_bird_fee = dto.earlyBirdFee;
+    if (dto.earlyBirdDeadline !== undefined)
+      updates.early_bird_deadline = dto.earlyBirdDeadline;
+    if (dto.feeActive !== undefined) updates.fee_active = dto.feeActive;
+    if (dto.applicationDeposit !== undefined)
+      updates.application_deposit = dto.applicationDeposit;
+    if (dto.instalmentPlan !== undefined)
+      updates.instalment_plan = dto.instalmentPlan;
+
+    const { data: updated, error } = await this.supabase
+      .from('cohorts')
+      .update(updates)
+      .eq('id', cohortId)
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    await this.supabase.from('cohort_fee_history').insert({
+      cohort_id: cohortId,
+      effective_date: now,
+      fee: dto.feeAmount,
+      application_policy: policy,
+      changed_by: actor,
+    });
+
+    return updated;
   }
 }

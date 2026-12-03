@@ -74,7 +74,14 @@ import {
   CustomReportBuilderDto,
   GeneratePresetReportDto,
 } from './dto/admin-reports-notifications.dto.js'
-
+import {
+  UpdateCohortFeeDto,
+  CohortAnnouncementDto,
+  UpdateCohortDetailsDto,
+  UpdatePlatformSettingsDto,
+  UserAdminActionDto,
+  CreateCohortDetailsDto,
+} from './dto/admin-settings-users-cohorts.dto.js'
 
 
 @ApiTags('Admin Portal - Dashboard')
@@ -498,7 +505,7 @@ export class AdminController {
     );
     return (res as any).send(file.content);
   }
-  
+
   @Get('notifications')
   @ApiOperation({ summary: 'Get Admin Notifications page metrics, compose options, templates, delivery health, and history' })
   async getNotificationsPage() {
@@ -527,5 +534,81 @@ export class AdminController {
     res.setHeader('Content-Type', file.contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
     return res.send(file.content);
+  }
+
+  // Platform Settings
+  @Get('settings')
+  async getPlatformSettings() {
+    return this.adminService.getPlatformSettingsPage();
+  }
+
+  @Patch('settings')
+  async updatePlatformSettings(@Body() dto: UpdatePlatformSettingsDto) {
+    return this.adminService.updatePlatformSettings(dto);
+  }
+
+  @Get('settings/audit-logs/export')
+  async exportAuditLogs(@Res() res: Response) {
+    const file = await this.adminService.exportAuditLogsCsv();
+    (res as any).setHeader('Content-Type', file.contentType);
+    (res as any).setHeader(
+      'Content-Disposition',
+      `attachment; filename="${file.fileName}"`,
+    );
+    return (res as any).send(file.content);
+  }
+
+  // User Details Page
+  @Get('users/:id/details')
+  async getUserDetails(@Param('id') id: string) {
+    return this.adminService.getUserDetailsPage(id);
+  }
+
+  @Post('users/:id/action')
+  async performUserAction(
+    @Param('id') id: string,
+    @Body() dto: UserAdminActionDto,
+  ) {
+    return this.adminService.performUserAction(id, dto);
+  }
+
+  // Cohort Details & Create Cohort Page
+  @Post('cohorts/create-detailed')
+  async createCohortWithDetails(@Body() dto: CreateCohortDetailsDto) {
+    return this.adminService.createCohortWithDetails(dto);
+  }
+
+  @Get('cohorts/:id/details')
+  async getCohortDetails(@Param('id') id: string) {
+    return this.adminService.getCohortDetailsPage(id);
+  }
+
+  @Patch('cohorts/:id/details')
+  async updateCohortDetails(
+    @Param('id') id: string,
+    @Body() dto: UpdateCohortDetailsDto,
+  ) {
+    return this.adminService.updateCohortDetails(id, dto);
+  }
+
+  @Post('cohorts/:id/close')
+  async closeCohort(@Param('id') id: string) {
+    return this.adminService.closeCohort(id);
+  }
+
+  @Post('cohorts/:id/announce')
+  async sendCohortAnnouncement(
+    @Param('id') id: string,
+    @Body() dto: CohortAnnouncementDto,
+  ) {
+    return this.adminService.sendCohortAnnouncement(id, dto);
+  }
+
+  @Patch('cohorts/:id/fee')
+  async updateCohortFee(
+    @Param('id') id: string,
+    @Body() dto: UpdateCohortFeeDto,
+  ) {
+    return this.adminService.updateCohortFee(id, dto);
   }
 }
