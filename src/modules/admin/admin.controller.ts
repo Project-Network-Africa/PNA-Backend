@@ -15,7 +15,6 @@ import { AdminService } from './admin.service.js';
 import {
   AdminDashboardQueryDto,
   CreateCohortDto,
-  InviteMentorDto,
   PublishContentDto,
 } from './dto/admin-dashboard.dto.js';
 import {
@@ -82,7 +81,13 @@ import {
   UserAdminActionDto,
   CreateCohortDetailsDto,
 } from './dto/admin-settings-users-cohorts.dto.js'
-
+import {
+  RequestApplicantMoreInfoDto,
+  ApplicantReviewDecisionDto,
+  InviteMentorDto,
+  FeeTargetAudience,
+  EditCohortFeePayloadDto,
+} from './dto/admin-reviews-invites-fee.dto.js'
 
 @ApiTags('Admin Portal - Dashboard')
 @Controller('admin')
@@ -111,13 +116,6 @@ export class AdminController {
   @ApiOperation({ summary: 'Quick Action: Create a new cohort group' })
   async createCohort(@Body() dto: CreateCohortDto) {
     return this.adminService.createCohort(dto);
-  }
-
-  // Quick Action 2: Invite Mentor
-  @Post('mentors/invite')
-  @ApiOperation({ summary: 'Quick Action: Invite a new mentor via email' })
-  async inviteMentor(@Body() dto: InviteMentorDto) {
-    return this.adminService.inviteMentor(dto);
   }
 
   // Quick Action 3: Publish CMS Content
@@ -610,5 +608,55 @@ export class AdminController {
     @Body() dto: UpdateCohortFeeDto,
   ) {
     return this.adminService.updateCohortFee(id, dto);
+  }
+
+  // Pending Applicants ("Awaiting reviews") & Actions
+  @Get('applicants/by-stage')
+  async getApplicantsByStage(@Query('stage') stage?: string) {
+    return this.adminService.listApplicantsByStage(stage);
+  }
+
+  @Post('applicants/:id/request-info')
+  async requestApplicantMoreInfo(
+    @Param('id') id: string,
+    @Body() dto: RequestApplicantMoreInfoDto,
+  ) {
+    return this.adminService.requestApplicantMoreInformation(id, dto);
+  }
+
+  @Post('applicants/:id/review-decision')
+  async decideApplicantReview(
+    @Param('id') id: string,
+    @Body() dto: ApplicantReviewDecisionDto,
+  ) {
+    return this.adminService.decideApplicantReview(id, dto);
+  }
+
+  // Mentor Invitation (Direct Registration Link)
+  @Post('mentors/invite')
+  async inviteMentor(@Body() dto: InviteMentorDto) {
+    return this.adminService.inviteMentor(dto);
+  }
+
+  // Cohort Fee Update Flow (Replacing .env Pricing)
+  @Get('cohorts/:id/pricing')
+  async getCohortEffectivePricing(@Param('id') id: string) {
+    return this.adminService.getEffectiveCohortPricing(id);
+  }
+
+  @Post('cohorts/:id/fee/review')
+  async reviewCohortFee(
+    @Param('id') id: string,
+    @Body() dto: EditCohortFeePayloadDto,
+  ) {
+    return this.adminService.reviewCohortFeeUpdate(id, dto);
+  }
+
+  @Post('cohorts/:id/fee/confirm')
+  async confirmCohortFee(
+    @Param('id') id: string,
+    @Body() dto: EditCohortFeePayloadDto,
+  ) {
+    return this.adminService.confirmCohortFeeUpdate(id, dto);
   }
 }

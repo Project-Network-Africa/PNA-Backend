@@ -4,7 +4,6 @@ import { EmailService } from '../email/email.service.js';
 import {
   AdminDashboardQueryDto,
   CreateCohortDto,
-  InviteMentorDto,
   PublishContentDto,
 } from './dto/admin-dashboard.dto.js';
 import {
@@ -71,7 +70,14 @@ import {
   UserAdminActionDto,
   CreateCohortDetailsDto,
 } from './dto/admin-settings-users-cohorts.dto.js'
-
+import {
+  RequestApplicantMoreInfoDto,
+  ApplicantReviewDecisionDto,
+  InviteMentorDto,
+  FeeTargetAudience,
+  EditCohortFeePayloadDto,
+} from './dto/admin-reviews-invites-fee.dto.js'
+import * as crypto from 'crypto';
 
 @Injectable()
 export class AdminService {
@@ -818,32 +824,6 @@ export class AdminService {
     });
 
     return { message: 'Cohort created successfully', cohort: data };
-  }
-
-  async inviteMentor(dto: InviteMentorDto, adminName = 'Admin') {
-    const frontendUrl = process.env.FRONTEND_URL || 'https://pnafrica.com';
-    const inviteLink = `${frontendUrl}/mentor/register?email=${encodeURIComponent(dto.email)}&firstName=${encodeURIComponent(dto.firstName)}&lastName=${encodeURIComponent(dto.lastName)}`;
-
-    await this.emailService.sendEmail(
-      dto.email,
-      'You are Invited to Join PN Africa as a Mentor',
-      `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px;">
-          <h2>Mentor Invitation - PN Africa</h2>
-          <p>Hello ${dto.firstName} ${dto.lastName},</p>
-          <p>You have been invited to join <strong>Project Network Africa</strong> as a <strong>${dto.profession}</strong> mentor.</p>
-          <p><a href="${inviteLink}" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;">Accept Invitation &amp; Complete Profile</a></p>
-        </div>
-      `,
-    );
-
-    await this.supabase.from('admin_audit_logs').insert({
-      actor_name: adminName,
-      action_type: 'MENTOR_VERIFIED',
-      description: `Invited ${dto.firstName} ${dto.lastName} (${dto.profession}) as a mentor`,
-    });
-
-    return { message: `Mentor invitation sent to ${dto.email}`, inviteLink };
   }
 
   async publishContent(dto: PublishContentDto, adminName = 'Admin') {
@@ -6698,5 +6678,522 @@ export class AdminService {
     });
 
     return updated;
+  }
+
+  async listApplicantsByStage(stage?: string) {
+    let query = this.supabase
+      .from('applicant_details')
+      .select('*, profiles(id, first_name, last_name, email, created_at), cohorts(id, name)')
+      .order('created_at', { ascending: false });
+
+    if (stage && stage.trim().length > 0) {
+      query = query.ilike('stage', stage.trim());
+    }
+
+    const { data, error } = await query;
+    if (error) throw new BadRequestException(error.message);
+
+    return (data || []).map((row: any) => {
+      const p = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+      const c = Array.isArray(row.cohorts) ? row.cohorts[0] : row.cohorts;
+      return {
+        id: row.id,
+        profileId: row.profile_id,
+        name: p ? `${p.first_name || ''} ${p.last_name || ''}`.trim() : 'Applicant',
+        email: p?.email || '',
+        profession: row.profession,
+        cohortId: row.cohort_id,
+        cohortName: c?.name || null,
+        stage: row.stage,
+        completionPercentage: Number(row.completion_percentage ?? 0),
+        createdAt: row.created_at,
+      };
+    });
+  }
+
+  async requestApplicantMoreInformation(
+    applicantIdOrProfileId: string,
+    dto: RequestApplicantMoreInfoDto,
+    actor = 'Admin',
+  ) {
+    const { data: appById } = await this.supabase
+      .from('applicant_details')
+      .select('*, profiles(id, first_name, last_name, email)')
+      .or(`id.eq.${applicantIdOrProfileId},profile_id.eq.${applicantIdOrProfileId}`)
+      .maybeSingle();
+
+    if (!appById) throw new NotFoundException('Applicant not found');
+
+    const profile = Array.isArray(appById.profiles)
+      ? appById.profiles[0]
+      : appById.profiles;
+    const recipientEmail = profile?.email;
+    const fullName =
+      `${profile?.first_name || ''} ${profile?.last_name || ''}`.trim() ||
+      'Applicant';
+    const now = new Date().toISOString();
+
+    await this.supabase
+      .from('applications')
+      .update({
+        more_info_requested_at: now,
+        more_info_message: dto.message,
+        updated_at: now,
+      })
+      .eq('profile_id', appById.profile_id);
+
+    if (recipientEmail) {
+      await this.emailService.sendEmail(
+        recipientEmail,
+        'Additional Information Requested — PN Africa Application',
+        `<p>Hi ${fullName},</p>
+         <p>Your application is currently in the <strong>Awaiting reviews</strong> stage. Our admissions team has requested additional information to continue verification:</p>
+         <blockquote>${dto.message.replace(/\n/g, '<br/>')}</blockquote>
+         <p>Please reply or update your application details at your earliest convenience.</p>`,
+      );
+    }
+
+    await this.supabase.from('notifications').insert({
+      profile_id: appById.profile_id,
+      title: 'Additional Information Requested',
+      message: dto.message,
+      type: 'pna_info',
+      is_read: false,
+    });
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: appById.cohort_id,
+      actor_name: actor,
+      action_type: 'APPLICATION_SUBMITTED',
+      description: `Requested more information from applicant ${fullName} (${recipientEmail || 'N/A'})`,
+    });
+
+    return {
+      status: 'More information requested',
+      stage: appById.stage,
+      emailSentTo: recipientEmail || null,
+    };
+  }
+
+  async decideApplicantReview(
+    applicantIdOrProfileId: string,
+    dto: ApplicantReviewDecisionDto,
+    actor = 'Admin',
+  ) {
+    const { data: applicant } = await this.supabase
+      .from('applicant_details')
+      .select('*, profiles(id, first_name, last_name, email)')
+      .or(`id.eq.${applicantIdOrProfileId},profile_id.eq.${applicantIdOrProfileId}`)
+      .maybeSingle();
+
+    if (!applicant) throw new NotFoundException('Applicant not found');
+
+    const profile = Array.isArray(applicant.profiles)
+      ? applicant.profiles[0]
+      : applicant.profiles;
+    const fullName =
+      `${profile?.first_name || ''} ${profile?.last_name || ''}`.trim() ||
+      'Applicant';
+    const email = profile?.email;
+    const now = new Date().toISOString();
+
+    if (dto.decision === 'approve') {
+      await this.supabase
+        .from('applicant_details')
+        .update({ stage: 'Cohort Match', cohort_match_at: now })
+        .eq('id', applicant.id);
+
+      await this.supabase
+        .from('applications')
+        .update({
+          application_status: 'Accepted',
+          stage: 'Cohort Match',
+          updated_at: now,
+        })
+        .eq('profile_id', applicant.profile_id);
+
+      if (email) {
+        const groupLink =
+          process.env.APPLICANT_COHORT_GROUP_LINK ||
+          process.env.FRONTEND_URL ||
+          'https://www.pnafrica.com';
+
+        await this.emailService.sendEmail(
+          email,
+          'Congratulations! Your PN Africa Application Has Been Approved',
+          `<p>Congratulations ${fullName},</p>
+           <p>Your application to <strong>PN Africa</strong> has been approved! Welcome to the next stage.</p>
+           <p>Cohort community link: <a href="${groupLink}">${groupLink}</a></p>`,
+        );
+      }
+
+      await this.supabase.from('admin_audit_logs').insert({
+        cohort_id: applicant.cohort_id,
+        actor_name: actor,
+        action_type: 'ACCOUNT_APPROVED',
+        description: `Approved applicant ${fullName} and sent congratulation email`,
+      });
+
+      return { decision: 'approved', nextStage: 'Cohort Match', emailSentTo: email };
+    }
+
+    // Reject
+    await this.supabase
+      .from('applications')
+      .update({
+        application_status: 'Rejected',
+        admin_note: dto.reason || 'Application not selected',
+        updated_at: now,
+      })
+      .eq('profile_id', applicant.profile_id);
+
+    if (email) {
+      await this.emailService.sendEmail(
+        email,
+        'Update on Your PN Africa Application',
+        `<p>Hi ${fullName},</p>
+         <p>Thank you for applying to <strong>PN Africa</strong>. After careful review, we are unable to move your application forward in this cycle.</p>
+         ${dto.reason ? `<p>Note: ${dto.reason}</p>` : ''}
+         <p>We encourage you to apply again in a future cohort.</p>`,
+      );
+    }
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: applicant.cohort_id,
+      actor_name: actor,
+      action_type: 'APPLICATION_SUBMITTED',
+      description: `Rejected applicant ${fullName} and sent rejection email`,
+    });
+
+    return { decision: 'rejected', emailSentTo: email };
+  }
+
+  async inviteMentor(dto: InviteMentorDto, actor = 'Admin') {
+    const { data: cohort } = await this.supabase
+      .from('cohorts')
+      .select('id, name')
+      .eq('id', dto.cohortId)
+      .maybeSingle();
+
+    if (!cohort) throw new NotFoundException('Selected cohort/programme not found');
+
+    const inviteToken = crypto.randomBytes(24).toString('hex');
+    const frontendBase = (
+      process.env.FRONTEND_URL || 'https://www.pnafrica.com'
+    ).replace(/\/+$/, '');
+    const registrationUrl = `${frontendBase}/mentor/register?token=${inviteToken}&email=${encodeURIComponent(
+      dto.email.trim(),
+    )}&cohortId=${encodeURIComponent(cohort.id)}`;
+
+    const { data: invite, error } = await this.supabase
+      .from('mentor_invitations')
+      .insert({
+        full_name: dto.fullName.trim(),
+        email: dto.email.trim().toLowerCase(),
+        area_of_expertise: dto.areaOfExpertise.trim(),
+        cohort_id: cohort.id,
+        cohort_name: cohort.name,
+        invite_token: inviteToken,
+        registration_url: registrationUrl,
+        status: 'Invited',
+        invited_by: actor,
+      })
+      .select()
+      .single();
+
+    if (error) throw new BadRequestException(error.message);
+
+    await this.emailService.sendEmail(
+      dto.email.trim(),
+      `Invitation to Join PN Africa Mentor Network (${cohort.name})`,
+      `<p>Hi ${dto.fullName.trim()},</p>
+       <p>You have been invited to join the <strong>PN Africa Mentor Network</strong> for <strong>${cohort.name}</strong> in the area of <strong>${dto.areaOfExpertise.trim()}</strong>.</p>
+       <p>Complete your mentor profile and set your availability directly using your registration link below:</p>
+       <p><a href="${registrationUrl}">${registrationUrl}</a></p>`,
+    );
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: cohort.id,
+      actor_name: actor,
+      action_type: 'MENTOR_VERIFIED',
+      description: `Sent mentor invitation to ${dto.fullName.trim()} (${dto.email.trim()}) for ${cohort.name}`,
+    });
+
+    return {
+      invitation: invite,
+      registrationUrl,
+      emailSentTo: dto.email.trim(),
+    };
+  }
+  
+  private async computeCohortFeeImpact(
+    cohortId: string,
+    appliesTo: FeeTargetAudience,
+  ) {
+    const { data: apps } = await this.supabase
+      .from('applications')
+      .select('id, profile_id, email, application_status, payment_status')
+      .eq('cohort_id', cohortId);
+
+    const list = apps || [];
+
+    const newApplicationCount =
+      appliesTo === 'New applicants only'
+        ? list.filter((a) => a.application_status === 'Draft').length
+        : appliesTo === 'Unsubmitted applications'
+          ? list.filter((a) => a.application_status === 'Draft').length
+          : appliesTo === 'All unpaid applicants'
+            ? list.filter((a) => a.payment_status !== 'Successful').length
+            : 0;
+
+    const existingFeeProtectedCount = list.filter(
+      (a) =>
+        a.application_status !== 'Draft' &&
+        (appliesTo === 'New applicants only' ||
+          appliesTo === 'Unsubmitted applications'),
+    ).length;
+
+    const paidApplicantsChangedCount = 0; // Paid applicants always keep their paid amount; never retroactively altered
+
+    return {
+      newApplicationCount,
+      existingFeeProtectedCount,
+      paidApplicantsChangedCount,
+      totalCohortApplications: list.length,
+    };
+  }
+
+  async getEffectiveCohortPricing(cohortId: string) {
+    const { data: cohort } = await this.supabase
+      .from('cohorts')
+      .select('*')
+      .eq('id', cohortId)
+      .maybeSingle();
+
+    if (!cohort) throw new NotFoundException('Cohort not found');
+
+    const now = Date.now();
+    const earlyBirdDeadlineMs = cohort.early_bird_deadline
+      ? new Date(cohort.early_bird_deadline).getTime()
+      : null;
+    const isEarlyBirdActive =
+      cohort.early_bird_fee !== null &&
+      cohort.early_bird_fee !== undefined &&
+      earlyBirdDeadlineMs !== null &&
+      now <= earlyBirdDeadlineMs;
+
+    const activeCheckoutFee = isEarlyBirdActive
+      ? Number(cohort.early_bird_fee)
+      : Number(cohort.fee_amount ?? 0);
+
+    return {
+      cohortId: cohort.id,
+      cohortName: cohort.name,
+      currency: cohort.currency || 'NGN',
+      currentFee: Number(cohort.fee_amount ?? 0),
+      earlyBirdFee:
+        cohort.early_bird_fee !== null && cohort.early_bird_fee !== undefined
+          ? Number(cohort.early_bird_fee)
+          : null,
+      earlyBirdDeadline: cohort.early_bird_deadline || null,
+      isEarlyBirdActive,
+      activeCheckoutFee,
+      applicationDeposit: Number(cohort.application_deposit ?? 0),
+      instalmentPlan: cohort.instalment_plan || 'Full Payment',
+      effectiveDate: cohort.effective_since || cohort.created_at,
+      applyFrom: cohort.apply_from_time || '00:00 GMT',
+      appliesTo: cohort.applies_to || 'New applications only',
+    };
+  }
+
+  async reviewCohortFeeUpdate(
+    cohortId: string,
+    dto: EditCohortFeePayloadDto,
+  ) {
+    const { data: cohort, error } = await this.supabase
+      .from('cohorts')
+      .select('*')
+      .eq('id', cohortId)
+      .maybeSingle();
+
+    if (error || !cohort) throw new NotFoundException('Cohort not found');
+
+    const impact = await this.computeCohortFeeImpact(cohortId, dto.appliesTo);
+
+    return {
+      cohortId: cohort.id,
+      cohortName: cohort.name,
+      currentFee: Number(cohort.fee_amount ?? 0),
+      newFee: Number(dto.newCohortFee),
+      earlyBirdFee:
+        dto.earlyBirdFee !== undefined ? Number(dto.earlyBirdFee) : null,
+      earlyBirdDeadline: dto.earlyBirdDeadline || null,
+      currency: dto.currency,
+      applicationDeposit: Number(dto.applicationDeposit ?? 0),
+      instalmentPlan: dto.instalmentPlan || 'Full Payment',
+      effectiveDate: dto.effectiveDate,
+      applyFrom: dto.applyFrom || '00:00 GMT',
+      appliesTo: dto.appliesTo,
+      reasonForChange: dto.reasonForChange || '',
+      internalAdminNote: dto.internalAdminNote || '',
+      metrics: {
+        newApplication: impact.newApplicationCount,
+        existingFeeProtected: impact.existingFeeProtectedCount,
+        paidApplicantsChanged: impact.paidApplicantsChangedCount,
+      },
+    };
+  }
+
+  async confirmCohortFeeUpdate(
+    cohortId: string,
+    dto: EditCohortFeePayloadDto,
+    actor = 'Admin',
+  ) {
+    const { data: cohort, error } = await this.supabase
+      .from('cohorts')
+      .select('*')
+      .eq('id', cohortId)
+      .maybeSingle();
+
+    if (error || !cohort) throw new NotFoundException('Cohort not found');
+
+    const previousFee = Number(cohort.fee_amount ?? 0);
+    const newFee = Number(dto.newCohortFee);
+    const nowIso = new Date().toISOString();
+
+    // 1. Preserve previous fee on submitted applications that already exist
+    const { data: existingApps } = await this.supabase
+      .from('applications')
+      .select('id, email, profile_id, application_status, payment_status, locked_fee_amount')
+      .eq('cohort_id', cohortId);
+
+    for (const app of existingApps || []) {
+      if (
+        app.application_status !== 'Draft' &&
+        (app.locked_fee_amount === null || app.locked_fee_amount === undefined)
+      ) {
+        await this.supabase
+          .from('applications')
+          .update({ locked_fee_amount: previousFee, updated_at: nowIso })
+          .eq('id', app.id);
+      }
+    }
+
+    // 2. Update cohort pricing & checkout fee source (replaces .env pricing)
+    const { data: updatedCohort, error: updateErr } = await this.supabase
+      .from('cohorts')
+      .update({
+        fee_amount: newFee,
+        early_bird_fee:
+          dto.earlyBirdFee !== undefined ? Number(dto.earlyBirdFee) : null,
+        early_bird_deadline: dto.earlyBirdDeadline || null,
+        currency: dto.currency,
+        application_deposit: Number(dto.applicationDeposit ?? 0),
+        instalment_plan: dto.instalmentPlan || 'Full Payment',
+        effective_since: dto.effectiveDate,
+        apply_from_time: dto.applyFrom || '00:00 GMT',
+        applies_to: dto.appliesTo,
+        fee_reason: dto.reasonForChange || null,
+        fee_internal_note: dto.internalAdminNote || null,
+        default_for_future_cohorts: dto.appliesTo === 'Future cohorts',
+        fee_active: true,
+      })
+      .eq('id', cohortId)
+      .select()
+      .single();
+
+    if (updateErr) throw new BadRequestException(updateErr.message);
+
+    // 3. Record old value, new value, administrator, and timestamp in fee history
+    await this.supabase.from('cohort_fee_history').insert({
+      cohort_id: cohortId,
+      effective_date: dto.effectiveDate,
+      fee: newFee,
+      old_fee: previousFee,
+      new_fee: newFee,
+      early_bird_fee:
+        dto.earlyBirdFee !== undefined ? Number(dto.earlyBirdFee) : null,
+      early_bird_deadline: dto.earlyBirdDeadline || null,
+      currency: dto.currency,
+      application_deposit: Number(dto.applicationDeposit ?? 0),
+      instalment_plan: dto.instalmentPlan || 'Full Payment',
+      apply_from_time: dto.applyFrom || '00:00 GMT',
+      application_policy: dto.appliesTo,
+      applies_to: dto.appliesTo,
+      reason_for_change: dto.reasonForChange || null,
+      internal_admin_note: dto.internalAdminNote || null,
+      changed_by: actor,
+    });
+
+    // 4. Queue email & in-app notifications for affected applicants
+    const affectedApps = (existingApps || []).filter((a) => {
+      if (dto.appliesTo === 'Unsubmitted applications') {
+        return a.application_status === 'Draft';
+      }
+      if (dto.appliesTo === 'All unpaid applicants') {
+        return a.payment_status !== 'Successful';
+      }
+      return false;
+    });
+
+    const subject = `Cohort Fee Update — ${cohort.name}`;
+    const bodyText = `The fee for ${cohort.name} has been updated from ${cohort.currency || 'NGN'} ${previousFee.toLocaleString()} to ${dto.currency} ${newFee.toLocaleString()} (Effective: ${dto.effectiveDate}, ${dto.applyFrom || '00:00 GMT'}).`;
+
+    if (affectedApps.length > 0) {
+      await this.supabase.from('cohort_fee_notifications').insert(
+        affectedApps.map((a) => ({
+          cohort_id: cohortId,
+          recipient_email: a.email,
+          recipient_profile_id: a.profile_id || null,
+          channels: ['email', 'in-app'],
+          subject,
+          message: bodyText,
+          status: 'Queued',
+        })),
+      );
+
+      const profileIds = affectedApps
+        .map((a) => a.profile_id)
+        .filter((id): id is string => Boolean(id));
+
+      if (profileIds.length > 0) {
+        await this.supabase.from('notifications').insert(
+          profileIds.map((pid) => ({
+            profile_id: pid,
+            title: subject,
+            message: bodyText,
+            type: 'payment',
+            is_read: false,
+          })),
+        );
+      }
+    }
+
+    await this.supabase.from('admin_audit_logs').insert({
+      cohort_id: cohortId,
+      actor_name: actor,
+      action_type: 'PAYMENT_RECEIVED',
+      description: `Updated ${cohort.name} fee from ${previousFee} to ${newFee} (${dto.appliesTo})`,
+    });
+
+    // 5. Return "Cohort fee updated successfully" modal summary
+    return {
+      modalTitle: 'Cohort fee updated successfully',
+      previousFee,
+      newFee,
+      currency: dto.currency,
+      appliesTo: dto.appliesTo,
+      completedSteps: [
+        { step: 'Cohort price and checkout updated', completed: true },
+        { step: 'Previous fee preserved for submitted applications', completed: true },
+        { step: 'Old/new value, administrator, and timestamp recorded', completed: true },
+        {
+          step: `Email and in-app notifications queued (${affectedApps.length} affected applicants)`,
+          completed: true,
+        },
+      ],
+      actions: ['View payment', 'Return to cohort', 'Create Announcement'],
+      cohort: updatedCohort,
+    };
   }
 }

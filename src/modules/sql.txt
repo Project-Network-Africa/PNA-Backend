@@ -1336,3 +1336,86 @@ create table if not exists public.cohort_fee_history (
 );
 
 alter table public.cohort_fee_history enable row level security;
+
+
+
+-- ==========================================
+-- 1. APPLICANTS: AWAITING REVIEWS & INFO REQUESTS
+-- ==========================================
+alter table public.applicant_details
+  drop constraint if exists applicant_details_stage_check;
+
+alter table public.applicant_details
+  add constraint applicant_details_stage_check
+  check (stage in (
+    'Applied',
+    'Awaiting reviews',
+    'Interview',
+    'Cohort Match',
+    'Onboarding',
+    'Active'
+  ));
+
+alter table public.applications
+  add column if not exists stage text not null default 'Awaiting reviews',
+  add column if not exists more_info_requested_at timestamp with time zone,
+  add column if not exists more_info_message text,
+  add column if not exists locked_fee_amount numeric(10,2);
+
+-- ==========================================
+-- 2. MENTOR INVITATIONS (DIRECT REGISTRATION LINK)
+-- ==========================================
+create table if not exists public.mentor_invitations (
+  id uuid default uuid_generate_v4() primary key,
+  full_name text not null,
+  email text not null,
+  area_of_expertise text not null,
+  cohort_id uuid references public.cohorts(id) on delete set null,
+  cohort_name text,
+  invite_token text not null unique,
+  registration_url text not null,
+  status text not null default 'Invited' check (status in ('Invited', 'Accepted', 'Expired')),
+  invited_by text not null default 'Admin',
+  invited_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  accepted_at timestamp with time zone
+);
+
+alter table public.mentor_invitations enable row level security;
+
+-- ==========================================
+-- 3. COHORT FEE UPDATES (REPLACING .ENV PRICING)
+-- ==========================================
+alter table public.cohorts
+  add column if not exists currency text not null default 'NGN',
+  add column if not exists apply_from_time text not null default '00:00 GMT',
+  add column if not exists default_for_future_cohorts boolean not null default false,
+  add column if not exists fee_reason text,
+  add column if not exists fee_internal_note text;
+
+alter table public.cohort_fee_history
+  add column if not exists old_fee numeric(10,2),
+  add column if not exists new_fee numeric(10,2),
+  add column if not exists early_bird_fee numeric(10,2),
+  add column if not exists early_bird_deadline timestamp with time zone,
+  add column if not exists currency text not null default 'NGN',
+  add column if not exists application_deposit numeric(10,2) not null default 0.00,
+  add column if not exists instalment_plan text not null default 'Full Payment',
+  add column if not exists apply_from_time text not null default '00:00 GMT',
+  add column if not exists applies_to text not null default 'New applications only',
+  add column if not exists reason_for_change text,
+  add column if not exists internal_admin_note text,
+  add column if not exists updated_at timestamp with time zone default timezone('utc'::text, now()) not null;
+
+create table if not exists public.cohort_fee_notifications (
+  id uuid default uuid_generate_v4() primary key,
+  cohort_id uuid references public.cohorts(id) on delete cascade not null,
+  recipient_email text,
+  recipient_profile_id uuid references public.profiles(id) on delete set null,
+  channels text[] not null default array['email', 'in-app']::text[],
+  subject text not null,
+  message text not null,
+  status text not null default 'Queued' check (status in ('Queued', 'Sent', 'Failed')),
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.cohort_fee_notifications enable row level security;
