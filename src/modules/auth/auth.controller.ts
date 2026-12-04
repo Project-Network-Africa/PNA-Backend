@@ -22,6 +22,10 @@ import {
   ConfirmPasswordResetDto,
   RequestPasswordResetDto,
 } from './dto/auth.dto.js';
+import {
+  AdminMagicLinkExchangeDto,
+  
+} from './dto/admin-exchange.dto.js';
 
 @ApiTags('Auth')
 @Controller('auth')
@@ -53,6 +57,16 @@ export class AuthController {
   ) {
     const result = await this.authService.verifyAdminMagicToken(token);
     return res.redirect(HttpStatus.FOUND, result.redirectUrl);
+  }
+
+  @Post('admin/exchange')
+  async exchangeAdminToken(@Body() dto: AdminMagicLinkExchangeDto) {
+    return this.authService.exchangeAdminMagicLink(dto);
+  }
+
+  @Post('admin/session')
+  async createAdminSession(@Body() dto: AdminMagicLinkExchangeDto) {
+    return this.authService.exchangeAdminMagicLink(dto);
   }
 
   // ==========================================

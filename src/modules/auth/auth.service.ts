@@ -1,12 +1,15 @@
+import * as crypto from 'crypto';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import * as crypto from 'crypto';
+import { JwtService, JwtSignOptions } from '@nestjs/jwt';
+import { AdminMagicLinkExchangeDto } from './dto/admin-exchange.dto.js';
 import { EmailService } from '../email/email.service.js';
 import {
   AdminEmailLoginDto,
@@ -21,7 +24,10 @@ import {
 export class AuthService {
   private supabase: SupabaseClient;
 
-  constructor(private readonly emailService: EmailService) {
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly emailService: EmailService
+  ) {
     this.supabase = createClient(
       process.env.SUPABASE_URL!,
       process.env.SUPABASE_SERVICE_ROLE_KEY!,
@@ -189,6 +195,127 @@ export class AuthService {
         role: 'Admin',
       },
     };
+  }
+
+  private isAuthorizedAdminEmail(email: string): boolean {
+    const normalized = email.trim().toLowerCase();
+    const rawList = process.env.ADMIN_EMAILS || '';
+    const allowed = rawList
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+
+    return allowed.includes(normalized);
+  }
+
+  async exchangeAdminMagicLink(dto: AdminMagicLinkExchangeDto) {
+    const email = dto.email.trim().toLowerCase();
+    const rawToken = dto.token_hash.trim();
+
+    if (!this.isAuthorizedAdminEmail(email)) {
+      throw new ForbiddenException('Email is not authorized for admin access');
+    }
+
+    // Check custom admin_login_tokens table (supports either raw token or pre-hashed token_hash)
+    const sha256Hash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const nowIso = new Date().toISOString();
+
+    const { data: tokenRecord } = await this.supabase
+      .from('admin_login_tokens')
+      .select('*')
+      .ilike('email', email)
+      .in('token_hash', [rawToken, sha256Hash])
+      .is('used_at', null)
+      .gt('expires_at', nowIso)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    let verifiedViaCustomToken = false;
+
+    if (tokenRecord) {
+      await this.supabase
+        .from('admin_login_tokens')
+        .update({ used_at: nowIso })
+        .eq('id', tokenRecord.id);
+      verifiedViaCustomToken = true;
+    } else if (this.supabase?.auth?.verifyOtp) {
+      // Fallback: verify magic-link token_hash via Supabase Auth if issued by Supabase
+      const { data: otpData, error: otpError } =
+        await this.supabase.auth.verifyOtp({
+          email,
+          token_hash: rawToken,
+          type: (dto.type as any) || 'magiclink',
+        });
+
+      if (otpError || !otpData?.user) {
+        throw new UnauthorizedException(
+          'Invalid or expired admin magic-link verification credential',
+        );
+      }
+    } else {
+      throw new UnauthorizedException(
+        'Invalid or expired admin magic-link verification credential',
+      );
+    }
+
+    // Look up or ensure admin profile
+    let { data: profile } = await this.supabase
+      .from('profiles')
+      .select('id, first_name, last_name, email, role, status')
+      .ilike('email', email)
+      .maybeSingle();
+
+    if (profile && profile.role !== 'Admin') {
+      throw new ForbiddenException('Account does not have Admin privileges');
+    }
+
+    if (profile) {
+      await this.supabase
+        .from('profiles')
+        .update({ last_login_at: nowIso, updated_at: nowIso })
+        .eq('id', profile.id);
+    }
+
+    const userId = profile?.id || tokenRecord?.id || email;
+    const jwtSecret = process.env.JWT_SECRET;
+    const rawExpiration = process.env.JWT_EXPIRATION || '7d';
+    const expiresInSeconds = 60 * 60 * 24 * 7; // matches JWT_EXPIRATION=7d
+
+    if (!jwtSecret) {
+  throw new InternalServerErrorException('JWT_SECRET is not configured');
+}
+
+const payload = {
+  sub: userId,
+  email,
+  role: 'Admin',
+  authMethod: verifiedViaCustomToken ? 'admin_magic_link' : 'supabase_magic_link',
+};
+
+const accessToken = await this.jwtService.signAsync(payload, {
+  secret: jwtSecret,
+  expiresIn: rawExpiration as JwtSignOptions['expiresIn'],
+});
+
+return {
+  access_token: accessToken,
+  token_type: 'Bearer',
+  expires_in: expiresInSeconds,
+  session: {
+    authenticated: true,
+    role: 'Admin',
+    email,
+    verifiedAt: nowIso,
+  },
+  user: {
+    id: userId,
+    email,
+    firstName: profile?.first_name || 'Admin',
+    lastName: profile?.last_name || '',
+    role: 'Admin',
+  },
+};
   }
 
   // ==========================================
