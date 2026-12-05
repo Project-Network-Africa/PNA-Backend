@@ -211,41 +211,70 @@ export class AuthService {
   async exchangeAdminMagicLink(dto: AdminMagicLinkExchangeDto) {
     const email = dto.email.trim().toLowerCase();
     const rawToken = dto.token_hash.trim();
+    let decodedToken = rawToken;
+    try {
+      decodedToken = decodeURIComponent(rawToken);
+    } catch {
+      decodedToken = rawToken;
+    }
 
     if (!this.isAuthorizedAdminEmail(email)) {
       throw new ForbiddenException('Email is not authorized for admin access');
     }
 
-    // Check custom admin_login_tokens table (supports either raw token or pre-hashed token_hash)
-    const sha256Hash = crypto.createHash('sha256').update(rawToken).digest('hex');
-    const nowIso = new Date().toISOString();
+    const candidateTokens = Array.from(
+      new Set(
+        [
+          rawToken,
+          decodedToken,
+          crypto.createHash('sha256').update(rawToken).digest('hex'),
+          crypto.createHash('sha256').update(decodedToken).digest('hex'),
+        ].filter(Boolean),
+      ),
+    );
 
-    const { data: tokenRecord } = await this.supabase
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const fiveMinutesAgoIso = new Date(now.getTime() - 5 * 60 * 1000).toISOString();
+
+    // Find matching non-expired admin login token
+    const { data: tokenRecord, error: tokenError } = await this.supabase
       .from('admin_login_tokens')
       .select('*')
       .ilike('email', email)
-      .in('token_hash', [rawToken, sha256Hash])
-      .is('used_at', null)
+      .in('token_hash', candidateTokens)
       .gt('expires_at', nowIso)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
 
+    if (tokenError) {
+      throw new BadRequestException(tokenError.message);
+    }
+
     let verifiedViaCustomToken = false;
 
     if (tokenRecord) {
+      // Reject if already used more than 5 minutes ago (prevents replay)
+      if (tokenRecord.used_at && tokenRecord.used_at < fiveMinutesAgoIso) {
+        throw new UnauthorizedException(
+          'Invalid or expired admin magic-link verification credential',
+        );
+      }
+
       await this.supabase
         .from('admin_login_tokens')
-        .update({ used_at: nowIso })
+        .update({ used_at: tokenRecord.used_at || nowIso })
         .eq('id', tokenRecord.id);
+
       verifiedViaCustomToken = true;
     } else if (this.supabase?.auth?.verifyOtp) {
-      // Fallback: verify magic-link token_hash via Supabase Auth if issued by Supabase
+      const otpType = (dto.type === 'magiclink' ? 'magiclink' : dto.type || 'magiclink') as any;
       const { data: otpData, error: otpError } =
         await this.supabase.auth.verifyOtp({
           email,
-          token_hash: rawToken,
-          type: (dto.type as any) || 'magiclink',
+          token_hash: decodedToken,
+          type: otpType,
         });
 
       if (otpError || !otpData?.user) {
@@ -259,7 +288,6 @@ export class AuthService {
       );
     }
 
-    // Look up or ensure admin profile
     let { data: profile } = await this.supabase
       .from('profiles')
       .select('id, first_name, last_name, email, role, status')
@@ -280,42 +308,42 @@ export class AuthService {
     const userId = profile?.id || tokenRecord?.id || email;
     const jwtSecret = process.env.JWT_SECRET;
     const rawExpiration = process.env.JWT_EXPIRATION || '7d';
-    const expiresInSeconds = 60 * 60 * 24 * 7; // matches JWT_EXPIRATION=7d
+    const expiresInSeconds = 60 * 60 * 24 * 7;
 
     if (!jwtSecret) {
-  throw new InternalServerErrorException('JWT_SECRET is not configured');
-}
+      throw new BadRequestException('JWT_SECRET is not configured');
+    }
 
-const payload = {
-  sub: userId,
-  email,
-  role: 'Admin',
-  authMethod: verifiedViaCustomToken ? 'admin_magic_link' : 'supabase_magic_link',
-};
+    const payload = {
+      sub: userId,
+      email,
+      role: 'Admin',
+      authMethod: verifiedViaCustomToken ? 'admin_magic_link' : 'supabase_magic_link',
+    };
 
-const accessToken = await this.jwtService.signAsync(payload, {
-  secret: jwtSecret,
-  expiresIn: rawExpiration as JwtSignOptions['expiresIn'],
-});
+    const accessToken = await this.jwtService.signAsync(payload, {
+      secret: jwtSecret,
+      expiresIn: rawExpiration as JwtSignOptions['expiresIn'],
+    });
 
-return {
-  access_token: accessToken,
-  token_type: 'Bearer',
-  expires_in: expiresInSeconds,
-  session: {
-    authenticated: true,
-    role: 'Admin',
-    email,
-    verifiedAt: nowIso,
-  },
-  user: {
-    id: userId,
-    email,
-    firstName: profile?.first_name || 'Admin',
-    lastName: profile?.last_name || '',
-    role: 'Admin',
-  },
-};
+    return {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: expiresInSeconds,
+      session: {
+        authenticated: true,
+        role: 'Admin',
+        email,
+        verifiedAt: nowIso,
+      },
+      user: {
+        id: userId,
+        email,
+        firstName: profile?.first_name || 'Admin',
+        lastName: profile?.last_name || '',
+        role: 'Admin',
+      },
+    };
   }
 
   // ==========================================
