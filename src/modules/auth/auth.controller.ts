@@ -135,4 +135,16 @@ export class AuthController {
   async refreshCurrentSession(@Req() req: any) {
     return this.authService.refreshUserState(req.user);
   }
+
+  @Post('logout')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Logs out the currently authenticated user (Admin, Applicant, or Mentor) and clears session state',
+  })
+  async logout(@Req() req: any) {
+    return this.authService.logoutUser(req.user, req.headers?.authorization);
+  }
 }

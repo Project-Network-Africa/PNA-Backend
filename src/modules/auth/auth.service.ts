@@ -806,4 +806,55 @@ export class AuthService {
       },
     };
   }
+
+  async logoutUser(authUser: any, authHeader?: string) {
+    const userId = authUser?.id || authUser?.sub;
+    const email = authUser?.email;
+    const role = authUser?.role;
+
+    if (!userId) {
+      throw new UnauthorizedException('Invalid or expired token.');
+    }
+
+    const bearerToken = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : undefined;
+
+    // For Applicant/Mentor sessions backed by Supabase Auth, sign out the user's Supabase session
+    // if a Supabase access token is present and it wasn't an Admin magic-link JWT.
+    if (role !== 'Admin' && bearerToken && authUser?.authMethod !== 'admin_magic_link') {
+      try {
+        await this.supabase.auth.admin.signOut(bearerToken);
+      } catch (err: any) {
+        this.logger.warn(
+          `Supabase signOut warning for user ${userId}: ${err?.message || err}`,
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // Update profile timestamp if profile exists
+    if (email) {
+      await this.supabase
+        .from('profiles')
+        .update({ updated_at: nowIso })
+        .ilike('email', email);
+    }
+
+    // Optional: log audit entry for Admin sign-outs
+    if (role === 'Admin' && email) {
+      await this.supabase.from('admin_audit_logs').insert({
+        actor_name: email,
+        action_type: 'ACCOUNT_APPROVED', // or another valid action_type in your enum
+        description: `Admin ${email} logged out of the Admin Portal`,
+      });
+    }
+
+    return {
+      message: 'Logged out successfully.',
+      role: role || 'User',
+      loggedOutAt: nowIso,
+    };
+  }
 }
