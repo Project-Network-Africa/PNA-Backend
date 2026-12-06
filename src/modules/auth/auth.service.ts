@@ -6,6 +6,7 @@ import {
   NotFoundException,
   UnauthorizedException,
   InternalServerErrorException,
+  Logger,
 } from '@nestjs/common';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { JwtService, JwtSignOptions } from '@nestjs/jwt';
@@ -23,6 +24,7 @@ import {
 @Injectable()
 export class AuthService {
   private supabase: SupabaseClient;
+  private readonly logger = new Logger(AuthService.name);
 
   constructor(
     private readonly jwtService: JwtService,
@@ -95,7 +97,8 @@ export class AuthService {
     }
 
     const tokenHash = this.hashToken(rawToken.trim());
-    const nowIso = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
 
     const { data: tokenRow, error } = await this.supabase
       .from('admin_login_tokens')
@@ -104,23 +107,29 @@ export class AuthService {
       .maybeSingle();
 
     if (error || !tokenRow) {
+      this.logger.warn(`Admin verify failed: token not found`);
       throw new UnauthorizedException('Invalid admin verification link.');
     }
 
     if (tokenRow.used_at) {
+      this.logger.warn(`Admin verify failed: token already used for ${tokenRow.email}`);
       throw new UnauthorizedException('This verification link has already been used.');
     }
 
-    if (new Date(tokenRow.expires_at).getTime() < Date.now()) {
-      throw new UnauthorizedException('This verification link has expired. Please request a new sign-in email.');
+    if (new Date(tokenRow.expires_at).getTime() < now.getTime()) {
+      this.logger.warn(`Admin verify failed: token expired for ${tokenRow.email}`);
+      throw new UnauthorizedException(
+        'This verification link has expired. Please request a new sign-in email.',
+      );
     }
 
+    const normalizedEmail = tokenRow.email.trim().toLowerCase();
     const allowedAdmins = this.getAllowedAdminEmails();
-    if (!allowedAdmins.includes(tokenRow.email.toLowerCase())) {
+    if (!allowedAdmins.includes(normalizedEmail)) {
       throw new ForbiddenException('Email is no longer authorized in ADMIN_EMAILS.');
     }
 
-    // Mark token single-use
+    // Mark initial magic-link token as used
     await this.supabase
       .from('admin_login_tokens')
       .update({ used_at: nowIso })
@@ -130,13 +139,13 @@ export class AuthService {
     let { data: profile } = await this.supabase
       .from('profiles')
       .select('*')
-      .eq('email', tokenRow.email)
+      .ilike('email', normalizedEmail)
       .maybeSingle();
 
     if (!profile) {
       const { data: createdAuth, error: createErr } =
         await this.supabase.auth.admin.createUser({
-          email: tokenRow.email,
+          email: normalizedEmail,
           email_confirm: true,
           user_metadata: {
             first_name: 'PN Africa',
@@ -164,26 +173,35 @@ export class AuthService {
         .eq('id', profile.id);
     }
 
-    // Generate Supabase session link / OTP for immediate frontend session exchange
-    const { data: linkData, error: linkErr } =
-      await this.supabase.auth.admin.generateLink({
-        type: 'magiclink',
-        email: tokenRow.email,
+    // Issue a short-lived (5 min), single-use exchange credential for POST /auth/admin/exchange
+    const exchangeCode = crypto.randomBytes(32).toString('hex');
+    const exchangeCodeHash = this.hashToken(exchangeCode);
+    const exchangeExpiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
+
+    const { error: exchangeInsertErr } = await this.supabase
+      .from('admin_login_tokens')
+      .insert({
+        email: normalizedEmail,
+        token_hash: exchangeCodeHash,
+        expires_at: exchangeExpiresAt,
       });
 
-    if (linkErr) {
-      throw new BadRequestException(linkErr.message);
+    if (exchangeInsertErr) {
+      throw new BadRequestException(exchangeInsertErr.message);
     }
 
-    const hashedAuthToken = linkData.properties?.hashed_token || '';
-    const dashboardUrl = `http://localhost:3000/admin/dashboard?token_hash=${encodeURIComponent(
-      hashedAuthToken,
-    )}&type=magiclink&email=${encodeURIComponent(tokenRow.email)}`;
+    const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(
+      /\/+$/,
+      '',
+    );
+    const dashboardUrl = `${frontendUrl}/admin/dashboard?token_hash=${encodeURIComponent(
+      exchangeCode,
+    )}&type=magiclink&email=${encodeURIComponent(normalizedEmail)}`;
 
     await this.supabase.from('admin_audit_logs').insert({
-      actor_name: tokenRow.email,
+      actor_name: normalizedEmail,
       action_type: 'ACCOUNT_APPROVED',
-      description: `Admin ${tokenRow.email} verified via magic email link and accessed the Admin Portal`,
+      description: `Admin ${normalizedEmail} verified via magic email link and accessed the Admin Portal`,
     });
 
     return {
@@ -191,7 +209,7 @@ export class AuthService {
       redirectUrl: dashboardUrl,
       admin: {
         id: profile?.id,
-        email: tokenRow.email,
+        email: normalizedEmail,
         role: 'Admin',
       },
     };
@@ -212,6 +230,7 @@ export class AuthService {
     const email = dto.email.trim().toLowerCase();
     const rawToken = dto.token_hash.trim();
     let decodedToken = rawToken;
+
     try {
       decodedToken = decodeURIComponent(rawToken);
     } catch {
@@ -219,44 +238,50 @@ export class AuthService {
     }
 
     if (!this.isAuthorizedAdminEmail(email)) {
+      this.logger.warn(`Admin exchange rejected: email not in ADMIN_EMAILS (${email})`);
       throw new ForbiddenException('Email is not authorized for admin access');
     }
 
-    const candidateTokens = Array.from(
+    const candidateHashes = Array.from(
       new Set(
         [
+          this.hashToken(rawToken),
+          this.hashToken(decodedToken),
           rawToken,
           decodedToken,
-          crypto.createHash('sha256').update(rawToken).digest('hex'),
-          crypto.createHash('sha256').update(decodedToken).digest('hex'),
         ].filter(Boolean),
       ),
     );
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const fiveMinutesAgoIso = new Date(now.getTime() - 5 * 60 * 1000).toISOString();
 
-    // Find matching non-expired admin login token
     const { data: tokenRecord, error: tokenError } = await this.supabase
       .from('admin_login_tokens')
       .select('*')
       .ilike('email', email)
-      .in('token_hash', candidateTokens)
-      .gt('expires_at', nowIso)
+      .in('token_hash', candidateHashes)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
 
     if (tokenError) {
+      this.logger.error(`admin_login_tokens lookup error for ${email}: ${tokenError.message}`);
       throw new BadRequestException(tokenError.message);
     }
 
-    let verifiedViaCustomToken = false;
+    let verifiedViaExchangeCode = false;
 
     if (tokenRecord) {
-      // Reject if already used more than 5 minutes ago (prevents replay)
-      if (tokenRecord.used_at && tokenRecord.used_at < fiveMinutesAgoIso) {
+      if (tokenRecord.used_at) {
+        this.logger.warn(`Admin exchange failed: credential already used for ${email}`);
+        throw new UnauthorizedException(
+          'Invalid or expired admin magic-link verification credential',
+        );
+      }
+
+      if (new Date(tokenRecord.expires_at).getTime() < now.getTime()) {
+        this.logger.warn(`Admin exchange failed: credential expired for ${email}`);
         throw new UnauthorizedException(
           'Invalid or expired admin magic-link verification credential',
         );
@@ -264,25 +289,28 @@ export class AuthService {
 
       await this.supabase
         .from('admin_login_tokens')
-        .update({ used_at: tokenRecord.used_at || nowIso })
+        .update({ used_at: nowIso })
         .eq('id', tokenRecord.id);
 
-      verifiedViaCustomToken = true;
+      verifiedViaExchangeCode = true;
     } else if (this.supabase?.auth?.verifyOtp) {
       const otpType = (dto.type === 'magiclink' ? 'magiclink' : dto.type || 'magiclink') as any;
-      const { data: otpData, error: otpError } =
-        await this.supabase.auth.verifyOtp({
-          email,
-          token_hash: decodedToken,
-          type: otpType,
-        });
+      const { data: otpData, error: otpError } = await this.supabase.auth.verifyOtp({
+        email,
+        token_hash: decodedToken,
+        type: otpType,
+      });
 
       if (otpError || !otpData?.user) {
+        this.logger.warn(
+          `Supabase verifyOtp failed for ${email} (type=${otpType}): ${otpError?.message || 'no user returned'}`,
+        );
         throw new UnauthorizedException(
           'Invalid or expired admin magic-link verification credential',
         );
       }
     } else {
+      this.logger.error('No matching tokenRecord and Supabase verifyOtp unavailable');
       throw new UnauthorizedException(
         'Invalid or expired admin magic-link verification credential',
       );
@@ -311,14 +339,14 @@ export class AuthService {
     const expiresInSeconds = 60 * 60 * 24 * 7;
 
     if (!jwtSecret) {
-      throw new BadRequestException('JWT_SECRET is not configured');
+      throw new InternalServerErrorException('JWT_SECRET is not configured');
     }
 
     const payload = {
       sub: userId,
       email,
       role: 'Admin',
-      authMethod: verifiedViaCustomToken ? 'admin_magic_link' : 'supabase_magic_link',
+      authMethod: verifiedViaExchangeCode ? 'admin_magic_link' : 'supabase_magic_link',
     };
 
     const accessToken = await this.jwtService.signAsync(payload, {
