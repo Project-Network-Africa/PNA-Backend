@@ -1,4 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Resend } from 'resend';
 
 export interface ApplicationReviewEmailPayload {
@@ -40,9 +43,23 @@ export interface MentorApplicationReviewEmailPayload {
 @Injectable()
 export class EmailService {
   private resend: Resend;
+  private readonly logo: Buffer;
 
   constructor() {
     this.resend = new Resend(process.env.RESEND_API_KEY);
+    const compiledLogoPath = fileURLToPath(
+      new URL('../../common/img/pn image 2.jpg', import.meta.url),
+    );
+    const sourceLogoPath = join(
+      process.cwd(),
+      'src',
+      'common',
+      'img',
+      'pn image 2.jpg',
+    );
+    this.logo = readFileSync(
+      existsSync(compiledLogoPath) ? compiledLogoPath : sourceLogoPath,
+    );
   }
 
   async sendEmail(to: string, subject: string, html: string) {
@@ -51,13 +68,115 @@ export class EmailService {
         from: `PN Africa <${process.env.EMAIL_FROM || 'noreply@pnafrica.com'}>`,
         to,
         subject,
-        html,
+        html: this.wrapEmailTemplate(html),
+        attachments: [
+          {
+            filename: 'pn-africa-logo.jpg',
+            content: this.logo,
+            contentId: 'pn-africa-logo',
+          },
+        ],
       });
       return { success: true, data };
     } catch (error: any) {
       console.error('Email delivery error:', error);
       return { success: false, error: error.message };
     }
+  }
+
+  private wrapEmailTemplate(content: string): string {
+    const styledContent = content.replace(
+      /<h([1-6])\b([^>]*)>/gi,
+      (_heading, level: string, attributes: string) => {
+        const styleAttribute = attributes.match(/\sstyle="([^"]*)"/i);
+        if (!styleAttribute) {
+          return `<h${level}${attributes} style="color: #111827;">`;
+        }
+
+        const style = styleAttribute[1];
+        const normalizedStyle = /(?:^|;)\s*color\s*:/i.test(style)
+          ? style.replace(/color\s*:[^;]+;?/i, 'color: #111827;')
+          : `${style.replace(/;?\s*$/, ';')} color: #111827;`;
+
+        return `<h${level}${attributes.replace(
+          styleAttribute[0],
+          ` style="${normalizedStyle}"`,
+        )}>`;
+      },
+    );
+
+    return `<!DOCTYPE html>
+      <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <style>
+            body, table, td {
+              font-family: Arial, Helvetica, sans-serif;
+            }
+            .email-card {
+              color: #56616d;
+              font-size: 15px;
+              line-height: 1.6;
+            }
+            .email-card h1,
+            .email-card h2,
+            .email-card h3,
+            .email-card h4,
+            .email-card h5,
+            .email-card h6 {
+              color: #111827 !important;
+            }
+            .email-card p,
+            .email-card li,
+            .email-card blockquote {
+              color: #56616d !important;
+            }
+          </style>
+        </head>
+        <body style="margin: 0; padding: 0; background-color: #effbfc;">
+          <table
+            role="presentation"
+            width="100%"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+            style="width: 100%; background-color: #effbfc; background-image: linear-gradient(180deg, #00B6CE 0%, #e9f9fb 42%, #ffffff 100%);"
+          >
+            <tr>
+              <td align="center" style="padding: 32px 16px;">
+                <table
+                  role="presentation"
+                  width="640"
+                  cellpadding="0"
+                  cellspacing="0"
+                  border="0"
+                  style="width: 100%; max-width: 640px;"
+                >
+                  <tr>
+                    <td align="center" style="padding: 0 16px 20px;">
+                      <img
+                        src="cid:pn-africa-logo"
+                        width="190"
+                        alt="PN Africa"
+                        style="display: block; width: 190px; max-width: 100%; height: auto; border: 0;"
+                      />
+                    </td>
+                  </tr>
+                  <tr>
+                    <td
+                      class="email-card"
+                      style="padding: 30px 28px; background-color: #ffffff; border: 1px solid #e6eef0; border-radius: 12px; color: #56616d; font-size: 15px; line-height: 1.6;"
+                    >
+                      ${styledContent}
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+        </body>
+      </html>`;
   }
 
   async applicantSessionSchedule(email: string, applicantName: string, mentorName: string, sessionTitle: string, formattedDate: string, meetLink: string) {
@@ -334,25 +453,60 @@ export class EmailService {
       loginLink?: string;
     },
   ) {
-    const loginLink = options?.loginLink || 'https://www.pnafrica.com/login';
-    const cohortGroupSection = options?.cohortGroupLink
-      ? `<p style="color: #4b5563; font-size: 15px;"><strong>Cohort Community Group:</strong> <a href="${options.cohortGroupLink}" style="color: #2563eb;">Join Cohort Group</a></p>`
-      : '';
 
     const html = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eaeaea; border-radius: 8px;">
-        <h2 style="color: #10b981;">Congratulations, ${applicantName}!</h2>
+        <h2 style="color: #000000;">Dear, ${applicantName}!</h2>
+        <h2 style="color: #000000;">Congratulations!</h2>
         <p style="color: #4b5563; font-size: 16px; line-height: 1.5;">
-          Your application${options?.cohortName ? ` for <strong>${options.cohortName}</strong>` : ''} at PN Africa has been <strong>Accepted</strong>!
+          We are thrilled to inform you that your application${options?.cohortName ? ` for <strong>${options.cohortName}</strong>` : ''} has been reviewed and you have been SELECTED to join PN Africa's upcoming cohort.
+
+          This is the beginning of your journey from learning to doing from theoretical knowledge to real-world product development.
+          You're about to become part of a select group of global tech professionals building live products and gaining the experience employers are looking for.
         </p>
         <div style="background-color: #f9fafb; padding: 16px; border-radius: 6px; margin: 20px 0;">
-          <h3 style="margin-top: 0; color: #111827;">Important Cohort &amp; Portal Links</h3>
-          ${cohortGroupSection}
-          <p style="color: #4b5563; font-size: 15px;"><strong>Create Your Portal Account:</strong> <a href="${registrationLink}" style="color: #2563eb;">${registrationLink}</a></p>
-          <p style="color: #4b5563; font-size: 15px;"><strong>Portal Login Page:</strong> <a href="${loginLink}" style="color: #2563eb;">${loginLink}</a></p>
+          <h3 style="margin-top: 0; color: #111827;">What's Next:</h3>
+          <p style="color: #4b5563; font-size: 15px;">
+          <strong>
+            Join WhatsApp Channel
+            Official WhatsApp Group → Receive cohort updates and announcements
+            Registration Closes → [Dec 24th, 2026]
+            Project Kickoff  → [Jan 4th, 2026]
+            Create Your Applicant Portal → Register to access your dashboard, track your progress, and connect with mentors and peers.
+          </strong>
+          </p>
+          <p style="color: #4b5563; font-size: 15px;">
+           <strong>Portal registeration page Page:
+           </strong> <a href="https://www.pnafrica.com/register" style="color: #2563eb;">Create your account</a></p>
         </div>
         <p style="color: #4b5563; font-size: 14px; line-height: 1.5;">
-          Since your details are already on file from your application, simply visit the registration link, enter the email address you applied with (<strong>${applicantEmail}</strong>), set your password, verify your email, and log in.
+          Join Our WhatsApp Community
+
+          The next stage is to ensure you join our WhatsApp Channel to stay connected, receive updates,
+          and be part of the cohort journey, kindly use the link below to join.
+
+          JOIN PN AFRICA WhatsApp: https://chat.whatsapp.com/LHkYRlLty2BBAi8RZ9yU0O?s=cl&p=i&iam=2
+
+          Important Information:
+
+          Program Duration: 12 weeks of intensive work
+          Team Composition: You'll be part of a cross-functional team (Product Manager,  Project Manager, Developers, Product Designer,  Business Analyst,  Data Analyst,  Quality Assurance Analyst, Cybersecurity Analyst)
+          Deliverable: A live, functional product
+          Time Commitment: 5-10 hours per week (flexible schedule)
+          Industry Verticals: HealthTech, FinTech, EdTech, AgriTech, HRTech, PropTech & more
+
+          Why PN Africa?
+
+          This isn't another bootcamp. PN Africa is structured to give you real product development experience, the kind that employers verify and value. By the end of 12 weeks, you'll have:
+
+          ✓ A product you built (proof of capability) ✓ Team collaboration experience (proof of working in teams) ✓ Mentor verification (industry professional validation) ✓ Employment-ready profile for IVP Africa's recruitment network
+
+          Questions Before Joining?
+          We're here to help. Reach out to us at [Projectnetworkafrica@gmail.com] or reply to this email.
+
+          See you in the Slack group!
+
+          P.S. This is an exclusive opportunity. Only 100 spots available per cohort. Welcome aboard!
         </p>
         <div style="text-align: center; margin: 32px 0;">
           <a href="${registrationLink}" 
