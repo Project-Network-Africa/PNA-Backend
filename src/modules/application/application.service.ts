@@ -631,4 +631,44 @@ export class ApplicationService {
 
     return { message: `Application status updated to ${newStatus}` };
   }
+
+  async sendIncompleteApplicationReminders() {
+  const delayHours = Number(process.env.APPLICATION_REMINDER_DELAY_HOURS || 24);
+  const cutoffIso = new Date(Date.now() - delayHours * 60 * 60 * 1000).toISOString();
+
+  const { data: incompleteApps, error } = await this.supabase
+    .from('applications')
+    .select('id, email, first_name, current_stage, application_status, updated_at, reminder_sent_at')
+    .eq('application_status', 'Draft')
+    .lt('current_stage', 4)
+    .lte('updated_at', cutoffIso)
+    .is('reminder_sent_at', null);
+
+  if (error || !incompleteApps?.length) {
+    return { sentCount: 0 };
+  }
+
+  const frontendUrl = (process.env.FRONTEND_URL || 'https://www.pnafrica.com').replace(/\/+$/, '');
+  let sentCount = 0;
+
+  for (const app of incompleteApps) {
+    if (!app.email) continue;
+    const continueUrl = `${frontendUrl}/apply?email=${encodeURIComponent(app.email)}`;
+    const res = await this.emailService.sendIncompleteApplicationReminderEmail(
+      app.email,
+      app.first_name || '',
+      app.current_stage || 1,
+      continueUrl,
+    );
+    if (res?.success) {
+      sentCount += 1;
+      await this.supabase
+        .from('applications')
+        .update({ reminder_sent_at: new Date().toISOString() })
+        .eq('id', app.id);
+    }
+  }
+
+  return { sentCount };
+}
 }

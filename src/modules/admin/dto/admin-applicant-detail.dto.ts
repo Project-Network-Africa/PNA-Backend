@@ -1,11 +1,17 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsNotEmpty, IsOptional, IsString, IsUUID } from 'class-validator';
+import { Transform } from 'class-transformer';
 
 export class ApproveApplicantsDto {
-  @ApiPropertyOptional({ example: '11111111-1111-1111-1111-111111111111' })
   @IsOptional()
-  @IsUUID()
+  @Transform(({ value }: { value: unknown }) =>
+    value === '' || value === null || value === undefined
+      ? undefined
+      : String(value).trim(),
+  )
+  @IsUUID('all', { message: 'mentorId must be a UUID' })
   mentorId?: string;
+
 
   @ApiPropertyOptional({ example: 'Strong portfolio and clear motivation' })
   @IsOptional()

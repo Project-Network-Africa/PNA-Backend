@@ -79,6 +79,23 @@ import {
 } from './dto/admin-reviews-invites-fee.dto.js'
 import * as crypto from 'crypto';
 
+// Outside the AdminService class:
+const TRACK_LABEL_MAP: Record<string, string> = {
+  PRODUCT_DESIGNER: 'Product Designer',
+  FRONTEND_DEVELOPER: 'Frontend Developer',
+  BACKEND_DEVELOPER: 'Backend Developer',
+  PRODUCT_MANAGER: 'Product Manager',
+  BUSINESS_ANALYST: 'Business Analyst',
+  PROJECT_COORDINATOR: 'Project Coordinator',
+  PROJECT_MANAGER: 'Project Manager',
+  'Product design': 'Product Designer',
+  'Frontend developer': 'Frontend Developer',
+  'backend developer': 'Backend Developer',
+  'product manager': 'Product Manager',
+  'Business analyst': 'Business Analyst',
+  'project coordinator': 'Project Coordinator',
+  'project manager': 'Project Manager',
+};
 @Injectable()
 export class AdminService {
   private supabase: SupabaseClient;
@@ -910,6 +927,35 @@ export class AdminService {
     throw new BadRequestException('Invalid urgent action category');
   }
 
+
+private resolveProgrammeLabel(track?: string | null): string {
+  if (!track) return 'Unassigned';
+  return TRACK_LABEL_MAP[track] || track;
+}
+
+private resolveCohortLabel(
+  app: { cohort_id?: string | null; cohort_name?: string | null },
+  cohortMap: Map<string, string>,
+): string {
+  if (app.cohort_name && app.cohort_name.trim()) {
+    return app.cohort_name.trim();
+  }
+  if (app.cohort_id && cohortMap.has(app.cohort_id)) {
+    return cohortMap.get(app.cohort_id)!;
+  }
+  return 'Unassigned';
+}
+
+private getApplicationCompletionStatus(app: {
+  application_status?: string | null;
+  current_stage?: number | null;
+}): 'Done' | 'Not Done' {
+  const isCompleted =
+    (app.application_status && app.application_status !== 'Draft') ||
+    (typeof app.current_stage === 'number' && app.current_stage >= 4);
+  return isCompleted ? 'Done' : 'Not Done';
+}
+
   // ==========================================
   // ADMIN APPLICANTS PAGE HELPERS
   // ==========================================
@@ -1413,6 +1459,61 @@ export class AdminService {
       .join('\n');
   }
 
+  private async assertEligibleForMentorAssignment(
+  application: {
+    id: string;
+    email: string;
+    profile_id?: string | null;
+    application_status?: string | null;
+  },
+  mentorId: string,
+) {
+  if (application.application_status !== 'Accepted') {
+    throw new BadRequestException(
+      'Applicant must be accepted/approved before a mentor can be assigned.',
+    );
+  }
+
+  if (!application.profile_id) {
+    throw new BadRequestException(
+      'Applicant must create their applicant portal account before a mentor can be assigned.',
+    );
+  }
+
+  const [{ data: profile }, { data: applicantDetails }, { data: mentor }] =
+    await Promise.all([
+      this.supabase
+        .from('profiles')
+        .select('id, role')
+        .eq('id', application.profile_id)
+        .maybeSingle(),
+      this.supabase
+        .from('applicant_details')
+        .select('id, profile_id')
+        .eq('profile_id', application.profile_id)
+        .maybeSingle(),
+      this.supabase
+        .from('mentors')
+        .select('id, profile_id, verification_status, is_active')
+        .eq('id', mentorId)
+        .maybeSingle(),
+    ]);
+
+  if (!profile || profile.role !== 'Applicant' || !applicantDetails) {
+    throw new BadRequestException(
+      'Applicant portal profile is not yet active; mentor assignment is blocked.',
+    );
+  }
+
+  if (!mentor || mentor.verification_status !== 'Approved' || mentor.is_active === false) {
+    throw new BadRequestException(
+      'Selected mentor must be accepted/approved and active before being assigned to a mentee.',
+    );
+  }
+
+  return mentor;
+}
+
   // ==========================================
   // ADMIN MENTORS PAGE HELPERS
   // ==========================================
@@ -1755,16 +1856,11 @@ export class AdminService {
     });
 
     if (profile?.email) {
-      await this.emailService.sendEmail(
+      await this.emailService.sendMentorContactEmail(
         profile.email,
-        `PN Africa Admin: ${dto.subject}`,
-        `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-            <h3>${dto.subject}</h3>
-            <p>Hello ${profile.first_name || 'Mentor'},</p>
-            <p>${dto.message}</p>
-          </div>
-        `,
+        profile.first_name || 'Mentor',
+        dto.subject,
+        dto.message,
       );
     }
 
@@ -1847,6 +1943,52 @@ export class AdminService {
       year: 'numeric',
     });
   }
+
+  // Helper inside AdminService
+private async getUserActivityAndStatusHistory(profile: {
+  id: string;
+  email: string;
+}): Promise<Array<Record<string, any>> | 'No History Logs'> {
+  const [{ data: userLogs }, { data: auditLogs }] = await Promise.all([
+    this.supabase
+      .from('user_activity_logs')
+      .select('id, action_label, location, device, metadata, created_at')
+      .eq('profile_id', profile.id)
+      .order('created_at', { ascending: false }),
+    this.supabase
+      .from('admin_audit_logs')
+      .select('id, actor_name, action_type, description, metadata, created_at')
+      .or(
+        `metadata->>userId.eq.${profile.id},metadata->>targetUserId.eq.${profile.id},description.ilike.%${profile.email}%`,
+      )
+      .order('created_at', { ascending: false }),
+  ]);
+
+  const combined = [
+    ...(userLogs || []).map((log) => ({
+      id: log.id,
+      type: 'user_activity',
+      action: log.action_label,
+      device: log.device || null,
+      location: log.location || null,
+      metadata: log.metadata || {},
+      createdAt: log.created_at,
+    })),
+    ...(auditLogs || []).map((log) => ({
+      id: log.id,
+      type: 'admin_audit',
+      actionType: log.action_type,
+      action: log.description,
+      actor: log.actor_name,
+      metadata: log.metadata || {},
+      createdAt: log.created_at,
+    })),
+  ].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+
+  return combined.length > 0 ? combined : 'No History Logs';
+}
 
   private getQuarterStartUtc(date: Date, quarterOffset = 0): Date {
     const currentQuarter = Math.floor(date.getUTCMonth() / 3);
@@ -4400,10 +4542,10 @@ export class AdminService {
     if (updErr) throw new BadRequestException(updErr.message);
 
     if (dto.reason) {
-      await this.emailService.sendEmail(
+      await this.emailService.sendApplicantRejectionEmail(
         app.email,
-        'Application Status Update - PN Africa',
-        `<p>Hello ${app.first_name},</p><p>Thank you for applying to PN Africa. After reviewing your application, we are unable to move forward at this time.</p><p><strong>Notes:</strong> ${dto.reason}</p>`,
+        app.first_name,
+        dto.reason,
       );
     }
 
@@ -5597,10 +5739,10 @@ export class AdminService {
     if (error) throw new BadRequestException(error.message);
 
     if (dto.emailWhenReady && dto.notifyEmail) {
-      await this.emailService.sendEmail(
+      await this.emailService.sendReportReadyEmail(
         dto.notifyEmail,
-        `Report Ready: ${reportName}`,
-        `<p>Your custom report <strong>${reportName}</strong> (${dto.fileExtension}) is ready to download from the Admin Reports page.</p>`,
+        reportName,
+        dto.fileExtension,
       );
     }
 
@@ -5867,10 +6009,10 @@ export class AdminService {
             continue;
           }
           try {
-            await this.emailService.sendEmail(
+            await this.emailService.sendAdminBroadcastEmail(
               u.email,
               dto.subject,
-              `<p>${dto.message.replace(/\n/g, '<br/>')}</p>`,
+              dto.message,
             );
             emailDelivered += 1;
           } catch {
@@ -6743,13 +6885,10 @@ export class AdminService {
       .eq('profile_id', appById.profile_id);
 
     if (recipientEmail) {
-      await this.emailService.sendEmail(
+      await this.emailService.sendApplicantMoreInformationRequestEmail(
         recipientEmail,
-        'Additional Information Requested — PN Africa Application',
-        `<p>Hi ${fullName},</p>
-         <p>Your application is currently in the <strong>Awaiting reviews</strong> stage. Our admissions team has requested additional information to continue verification:</p>
-         <blockquote>${dto.message.replace(/\n/g, '<br/>')}</blockquote>
-         <p>Please reply or update your application details at your earliest convenience.</p>`,
+        fullName,
+        dto.message,
       );
     }
 
@@ -6818,12 +6957,10 @@ export class AdminService {
           process.env.FRONTEND_URL ||
           'https://www.pnafrica.com';
 
-        await this.emailService.sendEmail(
+        await this.emailService.sendApplicantReviewApprovalEmail(
           email,
-          'Congratulations! Your PN Africa Application Has Been Approved',
-          `<p>Congratulations ${fullName},</p>
-           <p>Your application to <strong>PN Africa</strong> has been approved! Welcome to the next stage.</p>
-           <p>Cohort community link: <a href="${groupLink}">${groupLink}</a></p>`,
+          fullName,
+          groupLink,
         );
       }
 
@@ -6848,13 +6985,10 @@ export class AdminService {
       .eq('profile_id', applicant.profile_id);
 
     if (email) {
-      await this.emailService.sendEmail(
+      await this.emailService.sendApplicantReviewRejectionEmail(
         email,
-        'Update on Your PN Africa Application',
-        `<p>Hi ${fullName},</p>
-         <p>Thank you for applying to <strong>PN Africa</strong>. After careful review, we are unable to move your application forward in this cycle.</p>
-         ${dto.reason ? `<p>Note: ${dto.reason}</p>` : ''}
-         <p>We encourage you to apply again in a future cohort.</p>`,
+        fullName,
+        dto.reason,
       );
     }
 
@@ -6903,13 +7037,12 @@ export class AdminService {
 
     if (error) throw new BadRequestException(error.message);
 
-    await this.emailService.sendEmail(
+    await this.emailService.sendMentorInvitationEmail(
       dto.email.trim(),
-      `Invitation to Join PN Africa Mentor Network (${cohort.name})`,
-      `<p>Hi ${dto.fullName.trim()},</p>
-       <p>You have been invited to join the <strong>PN Africa Mentor Network</strong> for <strong>${cohort.name}</strong> in the area of <strong>${dto.areaOfExpertise.trim()}</strong>.</p>
-       <p>Complete your mentor profile and set your availability directly using your registration link below:</p>
-       <p><a href="${registrationUrl}">${registrationUrl}</a></p>`,
+      dto.fullName.trim(),
+      cohort.name,
+      dto.areaOfExpertise.trim(),
+      registrationUrl,
     );
 
     await this.supabase.from('admin_audit_logs').insert({

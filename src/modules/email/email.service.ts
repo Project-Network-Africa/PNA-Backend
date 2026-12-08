@@ -467,4 +467,135 @@ export class EmailService {
       html,
     );
   }
+
+  async sendIncompleteApplicationReminderEmail(
+  email: string,
+  firstName: string,
+  currentStage: number,
+  continueUrl: string,
+) {
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eaeaea; border-radius: 8px;">
+      <h2 style="color: #111827;">Complete Your PN Africa Application</h2>
+      <p style="color: #4b5563; font-size: 15px; line-height: 1.6;">
+        Hi ${firstName || 'there'}, we noticed you started your PN Africa application (currently at <strong>Step ${currentStage} of 4</strong>) but haven't submitted it yet.
+      </p>
+      <div style="text-align: center; margin: 28px 0;">
+        <a href="${continueUrl}"
+           style="background-color: #2563eb; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">
+          Continue Application
+        </a>
+      </div>
+      <p style="color: #6b7280; font-size: 13px;">
+        If you've already completed your application, you can safely ignore this reminder.
+      </p>
+    </div>
+  `;
+  return this.sendEmail(email, 'Reminder: Complete Your PN Africa Application', html);
+}
+
+  async sendMentorContactEmail(
+    email: string,
+    firstName: string,
+    subject: string,
+    message: string,
+  ) {
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <h3>${subject}</h3>
+        <p>Hello ${firstName},</p>
+        <p>${message}</p>
+      </div>
+    `;
+    return this.sendEmail(email, `PN Africa Admin: ${subject}`, html);
+  }
+
+  async sendApplicantRejectionEmail(
+    email: string,
+    firstName: string,
+    reason: string,
+  ) {
+    const html = `<p>Hello ${firstName},</p><p>Thank you for applying to PN Africa. After reviewing your application, we are unable to move forward at this time.</p><p><strong>Notes:</strong> ${reason}</p>`;
+    return this.sendEmail(email, 'Application Status Update - PN Africa', html);
+  }
+
+  async sendReportReadyEmail(
+    email: string,
+    reportName: string,
+    fileExtension: string,
+  ) {
+    const html = `<p>Your custom report <strong>${reportName}</strong> (${fileExtension}) is ready to download from the Admin Reports page.</p>`;
+    return this.sendEmail(email, `Report Ready: ${reportName}`, html);
+  }
+
+  async sendAdminBroadcastEmail(
+    email: string,
+    subject: string,
+    message: string,
+  ) {
+    const html = `<p>${message.replace(/\n/g, '<br/>')}</p>`;
+    return this.sendEmail(email, subject, html);
+  }
+
+  async sendApplicantMoreInformationRequestEmail(
+    email: string,
+    fullName: string,
+    message: string,
+  ) {
+    const html = `<p>Hi ${fullName},</p>
+      <p>Your application is currently in the <strong>Awaiting reviews</strong> stage. Our admissions team has requested additional information to continue verification:</p>
+      <blockquote>${message.replace(/\n/g, '<br/>')}</blockquote>
+      <p>Please reply or update your application details at your earliest convenience.</p>`;
+    return this.sendEmail(
+      email,
+      'Additional Information Requested — PN Africa Application',
+      html,
+    );
+  }
+
+  async sendApplicantReviewApprovalEmail(
+    email: string,
+    fullName: string,
+    groupLink: string,
+  ) {
+    const html = `<p>Congratulations ${fullName},</p>
+      <p>Your application to <strong>PN Africa</strong> has been approved! Welcome to the next stage.</p>
+      <p>Cohort community link: <a href="${groupLink}">${groupLink}</a></p>`;
+    return this.sendEmail(
+      email,
+      'Congratulations! Your PN Africa Application Has Been Approved',
+      html,
+    );
+  }
+
+  async sendApplicantReviewRejectionEmail(
+    email: string,
+    fullName: string,
+    reason?: string,
+  ) {
+    const reasonSection = reason ? `<p>Note: ${reason}</p>` : '';
+    const html = `<p>Hi ${fullName},</p>
+      <p>Thank you for applying to <strong>PN Africa</strong>. After careful review, we are unable to move your application forward in this cycle.</p>
+      ${reasonSection}
+      <p>We encourage you to apply again in a future cohort.</p>`;
+    return this.sendEmail(email, 'Update on Your PN Africa Application', html);
+  }
+
+  async sendMentorInvitationEmail(
+    email: string,
+    fullName: string,
+    cohortName: string,
+    areaOfExpertise: string,
+    registrationUrl: string,
+  ) {
+    const html = `<p>Hi ${fullName},</p>
+      <p>You have been invited to join the <strong>PN Africa Mentor Network</strong> for <strong>${cohortName}</strong> in the area of <strong>${areaOfExpertise}</strong>.</p>
+      <p>Complete your mentor profile and set your availability directly using your registration link below:</p>
+      <p><a href="${registrationUrl}">${registrationUrl}</a></p>`;
+    return this.sendEmail(
+      email,
+      `Invitation to Join PN Africa Mentor Network (${cohortName})`,
+      html,
+    );
+  }
 }
