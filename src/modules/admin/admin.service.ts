@@ -3079,6 +3079,128 @@ private async getUserActivityAndStatusHistory(profile: {
     return 'Pending';
   }
 
+  async listPayments(filters?: {
+  search?: string;
+  status?: string;
+  cohortId?: string;
+  reconciliationStatus?: string;
+}) {
+  let query = this.supabase
+    .from('payments')
+    .select(
+      `
+      id,
+      profile_id,
+      cohort_id,
+      payment_title,
+      amount_paid,
+      refund_amount,
+      payment_method,
+      payment_type,
+      currency,
+      gateway_fee,
+      billing_country,
+      status,
+      reconciliation_status,
+      refund_status,
+      refund_reason,
+      reference,
+      receipt_id,
+      receipt_url,
+      programme,
+      refund_eligible_until,
+      created_at,
+      updated_at,
+      profiles:profile_id (
+        id,
+        first_name,
+        last_name,
+        email,
+        role
+      ),
+      cohorts:cohort_id (
+        id,
+        name,
+        programme
+      )
+    `,
+    )
+    .order('created_at', { ascending: false });
+
+  if (filters?.status && filters.status.toLowerCase() !== 'all') {
+    query = query.eq('status', filters.status);
+  }
+
+  if (filters?.cohortId && filters.cohortId.toLowerCase() !== 'all') {
+    query = query.eq('cohort_id', filters.cohortId);
+  }
+
+  if (
+    filters?.reconciliationStatus &&
+    filters.reconciliationStatus.toLowerCase() !== 'all'
+  ) {
+    query = query.eq('reconciliation_status', filters.reconciliationStatus);
+  }
+
+  const { data, error } = await query;
+
+  if (error) {
+    throw new BadRequestException(error.message);
+  }
+
+  const normalizedSearch = filters?.search?.trim().toLowerCase() || '';
+  const rows = (data || [])
+    .map((item: any) => {
+      const profile = Array.isArray(item.profiles) ? item.profiles[0] : item.profiles;
+      const cohort = Array.isArray(item.cohorts) ? item.cohorts[0] : item.cohorts;
+      const fullName = `${profile?.first_name || ''} ${profile?.last_name || ''}`.trim();
+
+      return {
+        id: item.id,
+        profileId: item.profile_id,
+        payerName: fullName || profile?.email || 'Unknown',
+        payerEmail: profile?.email || '',
+        role: profile?.role || 'Applicant',
+        cohortId: item.cohort_id,
+        cohortName: cohort?.name || 'Unassigned',
+        programme: item.programme || cohort?.programme || 'Unassigned',
+        paymentTitle: item.payment_title,
+        amountPaid: Number(item.amount_paid || 0),
+        refundAmount: Number(item.refund_amount || 0),
+        gatewayFee: Number(item.gateway_fee || 0),
+        currency: item.currency || 'NGN',
+        paymentMethod: item.payment_method,
+        paymentType: item.payment_type || 'Full',
+        billingCountry: item.billing_country || 'Nigeria',
+        status: item.status,
+        reconciliationStatus: item.reconciliation_status || 'Pending',
+        refundStatus: item.refund_status || null,
+        refundReason: item.refund_reason || null,
+        reference: item.reference || null,
+        receiptId: item.receipt_id || null,
+        receiptUrl: item.receipt_url || null,
+        refundEligibleUntil: item.refund_eligible_until || null,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+      };
+    })
+    .filter((row) => {
+      if (!normalizedSearch) return true;
+      return (
+        row.payerName.toLowerCase().includes(normalizedSearch) ||
+        row.payerEmail.toLowerCase().includes(normalizedSearch) ||
+        (row.reference || '').toLowerCase().includes(normalizedSearch) ||
+        (row.receiptId || '').toLowerCase().includes(normalizedSearch) ||
+        row.paymentTitle.toLowerCase().includes(normalizedSearch)
+      );
+    });
+
+  return {
+    total: rows.length,
+    payments: rows,
+  };
+}
+
   async getPaymentsPageData(query: AdminPaymentsQueryDto) {
     const now = new Date();
     const nowMs = now.getTime();

@@ -462,6 +462,24 @@ export class AdminController {
     return this.adminService.suspendMentorDetail(id, dto);
   }
 
+  @Get('payments')
+  @ApiOperation({
+    summary: 'List all payments with optional search, status, cohort, and reconciliation filters',
+  })
+  async listPayments(
+    @Query('search') search?: string,
+    @Query('status') status?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('reconciliationStatus') reconciliationStatus?: string,
+  ) {
+    return this.adminService.listPayments({
+      search,
+      status,
+      cohortId,
+      reconciliationStatus,
+    });
+  }
+
   @Get('payments/:id/detail')
   @ApiOperation({ summary: 'Get full Payment Details page payload for an admin' })
   async getPaymentDetail(@Param('id') id: string) {
