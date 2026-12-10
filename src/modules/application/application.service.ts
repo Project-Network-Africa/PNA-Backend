@@ -102,10 +102,18 @@ export class ApplicationService {
   // ==========================================
   // STAGE 1: PERSONAL INFORMATION
   // ==========================================
-  async savePersonalInfo(dto: PersonalInfoStageDto, applicationId?: string) {
+  async savePersonalInfo(dto: PersonalInfoStageDto, applicationId?: string, app?: Record<string, any>) {
     this.assertApplicationIsOpen();
 
     if (applicationId) {
+      const pictureUrl = app?.profile_picture_url || null;
+      const incomingPicture = dto.profilePictureUrl ?? dto.avatarUrl;
+      const updatePayload: Record<string, any> = {
+        updated_at: new Date().toISOString(),
+      };
+      if (incomingPicture !== undefined) {
+        updatePayload.profile_picture_url = incomingPicture || null;
+      }
       const { data, error } = await this.supabase
         .from('applications')
         .update({
@@ -145,8 +153,101 @@ export class ApplicationService {
       .single();
 
     if (error) throw new BadRequestException(error.message);
-    return { message: 'Application draft created', application: data };
+    const pictureUrl = app?.profile_picture_url || null;
+    return { 
+      message: 'Application draft created', 
+      application: data,
+      ...app,
+      profilePictureUrl: pictureUrl,
+      avatarUrl: pictureUrl,
+    };
   }
+
+  async uploadProfilePicture(
+  file: Express.Multer.File,
+  email?: string,
+  applicationId?: string,
+) {
+  if (!file) {
+    throw new BadRequestException('Profile picture file is required');
+  }
+
+  const allowedMimeTypes = [
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+  ];
+  if (!allowedMimeTypes.includes(file.mimetype)) {
+    throw new BadRequestException(
+      'Only JPEG, PNG, WEBP, and GIF images are allowed for profile pictures',
+    );
+  }
+
+  const maxBytes = 5 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new BadRequestException('Profile picture must be 5MB or smaller');
+  }
+
+  const ext = (file.originalname.split('.').pop() || 'png').toLowerCase();
+  const safeSlug = (email || 'applicant')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '_');
+  const filePath = `applicants/${safeSlug}/${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}.${ext}`;
+
+  const { error: uploadError } = await this.supabase.storage
+    .from('avatars')
+    .upload(filePath, file.buffer, {
+      contentType: file.mimetype,
+      upsert: true,
+    });
+
+  if (uploadError) {
+    throw new BadRequestException(uploadError.message);
+  }
+
+  const { data: publicUrlData } = this.supabase.storage
+    .from('avatars')
+    .getPublicUrl(filePath);
+
+  const imageUrl = publicUrlData.publicUrl;
+
+  if (applicationId) {
+    await this.supabase
+      .from('applications')
+      .update({
+        profile_picture_url: imageUrl,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', applicationId);
+  } else if (email) {
+    await this.supabase
+      .from('applications')
+      .update({
+        profile_picture_url: imageUrl,
+        updated_at: new Date().toISOString(),
+      })
+      .ilike('email', email.trim());
+  }
+
+  return {
+    url: imageUrl,
+    publicUrl: imageUrl,
+    profilePictureUrl: imageUrl,
+  };
+}
+
+private formatApplicationResponse(app: Record<string, any>) {
+  const pictureUrl = app?.profile_picture_url || null;
+
+  return {
+    ...app,
+    profilePictureUrl: pictureUrl,
+    avatarUrl: pictureUrl,
+  };
+}
 
   // ==========================================
   // STAGE 2: ROLE / TRACK & COHORT SELECTION

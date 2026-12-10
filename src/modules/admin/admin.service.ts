@@ -80,7 +80,7 @@ import {
 import * as crypto from 'crypto';
 
 // Outside the AdminService class:
-const TRACK_LABEL_MAP: Record<string, string> = {
+export const TRACK_LABEL_MAP: Record<string, string> = {
   PRODUCT_DESIGNER: 'Product Designer',
   FRONTEND_DEVELOPER: 'Frontend Developer',
   BACKEND_DEVELOPER: 'Backend Developer',
@@ -88,6 +88,9 @@ const TRACK_LABEL_MAP: Record<string, string> = {
   BUSINESS_ANALYST: 'Business Analyst',
   PROJECT_COORDINATOR: 'Project Coordinator',
   PROJECT_MANAGER: 'Project Manager',
+  CYBERSECURITY: 'Cybersecurity',
+  DATA_ANALYST: 'Data Analyst',
+  // Legacy / casing fallbacks
   'Product design': 'Product Designer',
   'Frontend developer': 'Frontend Developer',
   'backend developer': 'Backend Developer',
@@ -95,6 +98,10 @@ const TRACK_LABEL_MAP: Record<string, string> = {
   'Business analyst': 'Business Analyst',
   'project coordinator': 'Project Coordinator',
   'project manager': 'Project Manager',
+  'cybersecurity': 'Cybersecurity',
+  'data analyst': 'Data Analyst',
+  'Data analyst': 'Data Analyst',
+  'Data Analyst': 'Data Analyst',
 };
 @Injectable()
 export class AdminService {
@@ -1066,7 +1073,7 @@ private getApplicationCompletionStatus(app: {
       this.supabase.from('cohorts').select('id, name, start_date, end_date').order('start_date', { ascending: false }),
       this.supabase.from('tracks').select('id, code, label').eq('is_active', true),
       this.supabase.from('mentors').select('id, profile_id, profession'),
-      this.supabase.from('profiles').select('id, first_name, last_name, email, updated_at, is_active'),
+      this.supabase.from('profiles').select('id, first_name, last_name, email, avatar_url, updated_at, is_active'),
     ]);
 
     if (appsError) throw new BadRequestException(appsError.message);
@@ -1149,6 +1156,12 @@ private getApplicationCompletionStatus(app: {
             : undefined,
       });
 
+      const resolvedProfilePictureUrl =
+        app.profile_picture_url ||
+        details?.profile_picture_url ||
+        profile?.avatar_url ||
+        null;
+
       const actions: Array<'View' | 'Assign' | 'Resolve'> = ['View'];
       if (!mentorId) {
         actions.push('Assign');
@@ -1182,6 +1195,9 @@ private getApplicationCompletionStatus(app: {
         portfolioLink: app.portfolio_link || details?.portfolio_link || null,
         linkedinLink: app.linkedin_link || details?.linkedin_link || null,
         resumeUrl: app.resume_url || details?.resume_url || null,
+        profilePictureUrl: resolvedProfilePictureUrl,
+        profileImageUrl: resolvedProfilePictureUrl,
+        avatarUrl: resolvedProfilePictureUrl,
         whyJoin: app.why_join || null,
       };
     });
@@ -1204,6 +1220,11 @@ private getApplicationCompletionStatus(app: {
         lastActiveIso,
         completionPercentage: Number(d.completion_percentage || 0),
       });
+
+      const resolvedProfilePictureUrl =
+        d.profile_picture_url ||
+        profile?.avatar_url ||
+        null;
 
       const actions: Array<'View' | 'Assign' | 'Resolve'> = ['View'];
       if (!mentorId) actions.push('Assign');
@@ -1236,6 +1257,9 @@ private getApplicationCompletionStatus(app: {
         portfolioLink: d.portfolio_link || null,
         linkedinLink: d.linkedin_link || null,
         resumeUrl: d.resume_url || null,
+        profilePictureUrl: resolvedProfilePictureUrl,
+        profileImageUrl: resolvedProfilePictureUrl,
+        avatarUrl: resolvedProfilePictureUrl,
         whyJoin: null,
       });
     }

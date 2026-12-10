@@ -25,6 +25,47 @@ export class ApplicantService {
     );
   }
 
+  async syncApplicationProfilePictureToPortal(
+  profileId: string,
+  email: string,
+): Promise<string | null> {
+  const { data: app } = await this.supabase
+    .from('applications')
+    .select('id, profile_picture_url')
+    .ilike('email', email.trim())
+    .not('profile_picture_url', 'is', null)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!app?.profile_picture_url) {
+    return null;
+  }
+
+  await Promise.all([
+    this.supabase
+      .from('applications')
+      .update({ profile_id: profileId })
+      .eq('id', app.id)
+      .is('profile_id', null),
+    this.supabase
+      .from('profiles')
+      .update({
+        avatar_url: app.profile_picture_url,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', profileId),
+    this.supabase
+      .from('applicant_details')
+      .update({
+        profile_picture_url: app.profile_picture_url,
+      })
+      .eq('profile_id', profileId),
+  ]);
+
+  return app.profile_picture_url;
+}
+
   async getDashboardData(userId: string) {
     // 1. Fetch applicant profile & core details
     const { data: profile, error: profileError } = await this.supabase

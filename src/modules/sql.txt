@@ -1419,3 +1419,50 @@ create table if not exists public.cohort_fee_notifications (
 );
 
 alter table public.cohort_fee_notifications enable row level security;
+
+
+-- 1. Add profile_picture_url to applications and applicant_details
+alter table public.applications
+  add column if not exists profile_picture_url text;
+
+alter table public.applicant_details
+  add column if not exists profile_picture_url text;
+
+-- 2. Create public storage bucket for profile pictures / avatars
+insert into storage.buckets (id, name, public)
+values ('avatars', 'avatars', true)
+on conflict (id) do nothing;
+
+create policy "Anyone can upload avatars"
+  on storage.objects for insert
+  to anon, authenticated
+  with check (bucket_id = 'avatars');
+
+create policy "Anyone can view avatars"
+  on storage.objects for select
+  to anon, authenticated
+  using (bucket_id = 'avatars');
+
+-- 3. Insert Cybersecurity and Data Analyst into public.tracks
+insert into public.tracks (code, label) values
+  ('CYBERSECURITY', 'Cybersecurity'),
+  ('DATA_ANALYST', 'Data Analyst')
+on conflict (code) do nothing;
+
+-- 4. Update applications_track_check constraint to include Cybersecurity & Data Analyst
+alter table public.applications
+  drop constraint if exists applications_track_check;
+
+alter table public.applications
+  add constraint applications_track_check
+  check (track in (
+    'PRODUCT_DESIGNER',
+    'FRONTEND_DEVELOPER',
+    'BACKEND_DEVELOPER',
+    'PRODUCT_MANAGER',
+    'BUSINESS_ANALYST',
+    'PROJECT_COORDINATOR',
+    'PROJECT_MANAGER',
+    'CYBERSECURITY',
+    'DATA_ANALYST'
+  ));

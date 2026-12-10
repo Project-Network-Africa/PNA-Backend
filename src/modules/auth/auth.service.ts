@@ -36,6 +36,47 @@ export class AuthService {
     );
   }
 
+  async syncApplicationProfilePictureToPortal(
+  profileId: string,
+  email: string,
+): Promise<string | null> {
+  const { data: app } = await this.supabase
+    .from('applications')
+    .select('id, profile_picture_url')
+    .ilike('email', email.trim())
+    .not('profile_picture_url', 'is', null)
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!app?.profile_picture_url) {
+    return null;
+  }
+
+  await Promise.all([
+    this.supabase
+      .from('applications')
+      .update({ profile_id: profileId })
+      .eq('id', app.id)
+      .is('profile_id', null),
+    this.supabase
+      .from('profiles')
+      .update({
+        avatar_url: app.profile_picture_url,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', profileId),
+    this.supabase
+      .from('applicant_details')
+      .update({
+        profile_picture_url: app.profile_picture_url,
+      })
+      .eq('profile_id', profileId),
+  ]);
+
+  return app.profile_picture_url;
+}
+
   private getAllowedAdminEmails(): string[] {
     return (process.env.ADMIN_EMAILS || '')
       .split(',')
@@ -557,6 +598,14 @@ export class AuthService {
         .update({ profile_id: userId, updated_at: nowIso })
         .eq('id', applicantApp.id);
 
+    if (applicantApp.id && applicantApp.email) {
+      await this.syncApplicationProfilePictureToPortal(
+        applicantApp.profile_id || userId,
+        applicantApp.email,
+      )
+
+    }
+
       await this.supabase.from('applicant_details').upsert(
         {
           profile_id: userId,
@@ -574,12 +623,23 @@ export class AuthService {
       );
     }
 
+    const resolvedAvatar =
+      applicantApp?.avatar_url ||
+      applicantApp?.profile_picture_url ||
+      applicantApp?.profile_picture_url ||
+      null;
+
     return {
       message:
         'Registration successful! A verification email has been sent to your email address. Please verify your account, then log in.',
       role,
       email: normalizedEmail,
       loginUrl: `${frontendUrl}/login`,
+      avatarUrl:
+        applicantApp?.avatar_url ||
+        applicantApp?.profile_picture_url ||
+        applicantApp?.profile_picture_url ||
+        null,
     };
   }
 

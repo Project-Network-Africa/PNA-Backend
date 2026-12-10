@@ -9,6 +9,8 @@ export enum TrackEnum {
   BUSINESS_ANALYST = 'BUSINESS_ANALYST',
   PROJECT_COORDINATOR = 'PROJECT_COORDINATOR',
   PROJECT_MANAGER = 'PROJECT_MANAGER',
+  CYBERSECURITY = 'CYBERSECURITY',
+  DATA_ANALYST= 'DATA_ANALYST',
 }
 
 export enum ExperienceLevelEnum {
@@ -23,6 +25,14 @@ export enum PaymentMethodEnum {
 }
 
 export class PersonalInfoStageDto {
+  @IsOptional()
+  @IsString()
+  profilePictureUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  avatarUrl?: string;
+
   @ApiProperty({ example: 'Caleb', required: false })
   @IsString()
   @IsOptional()
@@ -50,6 +60,7 @@ export class PersonalInfoStageDto {
 }
 
 export class ProgramSelectionStageDto {
+  
   @ApiProperty({ enum: TrackEnum, example: TrackEnum.BACKEND_DEVELOPER })
   @IsEnum(TrackEnum)
   @IsNotEmpty()

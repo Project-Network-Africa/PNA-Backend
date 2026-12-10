@@ -1,13 +1,15 @@
 import {
   Body,
   Controller,
+  BadRequestException,
   Get,
   Param,
   Post,
   Put,
-  UploadedFile,
+  Query,
   UseInterceptors,
   ParseFilePipe,
+  UploadedFile,
   MaxFileSizeValidator,
   FileTypeValidator,
 } from '@nestjs/common';
@@ -15,6 +17,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ApplicationService } from './application.service.js';
 import type{ UploadedResumeFile } from './application.service.js';
+import Multer from 'multer';
 import {
   PersonalInfoStageDto,
   ProgramSelectionStageDto,
@@ -29,12 +32,43 @@ import {
 export class ApplicationController {
   constructor(private readonly applicationService: ApplicationService) {}
 
+  @Post('upload-profile-picture')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Upload applicant profile picture during Stage 1' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        email: { type: 'string', example: 'applicant@example.com' },
+        applicationId: { type: 'string', example: 'uuid-here' },
+      },
+      required: ['file'],
+    },
+  })
+  async uploadProfilePicture(
+    @UploadedFile() file: Express.Multer.File,
+    @Body('email') bodyEmail?: string,
+    @Body('applicationId') bodyApplicationId?: string,
+    @Query('email') queryEmail?: string,
+    @Query('applicationId') queryApplicationId?: string,
+  ) {
+    return this.applicationService.uploadProfilePicture(
+      file,
+      bodyEmail || queryEmail,
+      bodyApplicationId || queryApplicationId,
+    );
+  }
+
+
   // STAGE 1: Personal Information
   @Post('stage-1-personal')
   @ApiOperation({ summary: 'Stage 1: Save personal info (Supports Save & Exit or Continue)' })
   async savePersonalInfo(
     @Body() dto: PersonalInfoStageDto,
     @Body('applicationId') applicationId?: string,
+    @Body('app') app?: Record<string, any>,
   ) {
     return this.applicationService.savePersonalInfo(dto, applicationId);
   }
