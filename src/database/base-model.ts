@@ -6,7 +6,7 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 
-/** Maps camelCase properties to the snake_case columns and Postgres default constraint names in sql.txt. */
+/** Maps camelCase properties to the snake_case columns and Postgres default constraint names. */
 export class SnakeNamingStrategy extends DefaultNamingStrategy {
   columnName(propertyName: string, customName: string): string {
     return (

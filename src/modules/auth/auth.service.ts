@@ -201,10 +201,12 @@ export class AuthService {
         );
       }
 
+      // The signup trigger creates every profile as Applicant
       const { data: syncedProfile } = await this.supabase
         .from('profiles')
-        .select('*')
+        .update({ role: 'Admin', updated_at: nowIso })
         .eq('id', createdAuth.user.id)
+        .select('*')
         .maybeSingle();
       profile = syncedProfile;
     } else if (profile.role !== 'Admin') {

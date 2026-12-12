@@ -15,7 +15,7 @@ import { AbstractModel } from '../../../util/abstract-model.js';
 import { Profile } from '../../auth/models/profile.model.js';
 
 @Entity('applicant_progress_history')
-@Index('applicant_progress_history_profile_idx', { synchronize: false }) // defined in sql.txt
+@Index('applicant_progress_history_profile_idx', { synchronize: false }) // defined in the baseline migration
 export class ApplicantProgressHistory {
   @PrimaryGeneratedColumn('uuid')
   id: string;

@@ -44,7 +44,7 @@ import { Profile } from '../../auth/models/profile.model.js';
   'applications_track_check',
   `track IN ('PRODUCT_DESIGNER', 'FRONTEND_DEVELOPER', 'BACKEND_DEVELOPER', 'PRODUCT_MANAGER', 'BUSINESS_ANALYST', 'PROJECT_COORDINATOR', 'PROJECT_MANAGER', 'CYBERSECURITY', 'DATA_ANALYST')`,
 )
-@Index('applications_email_cohort_unique_idx', { synchronize: false }) // defined in sql.txt
+@Index('applications_email_cohort_unique_idx', { synchronize: false }) // defined in the baseline migration
 export class Application extends TimestampedEntity {
   @Column({ type: 'uuid', unique: true, nullable: true })
   profileId: string | null;
