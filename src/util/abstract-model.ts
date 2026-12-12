@@ -97,6 +97,22 @@ export abstract class AbstractModel<
     };
   }
 
+
+  async count(where?: FindOptionsWhere<T>): Promise<number> {
+    return await this.repository.count({ where });
+  }
+
+  // insert, or update the row that matches conflictPaths (needs a unique constraint on them)
+  async upsert(
+    data: Partial<T>[],
+    conflictPaths: (keyof T & string)[],
+  ): Promise<void> {
+    await this.repository.upsert(
+      data as QueryDeepPartialEntity<T>[],
+      conflictPaths,
+    );
+  }
+
   // update
   async update(
     id: string,

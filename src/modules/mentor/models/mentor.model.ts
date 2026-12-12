@@ -21,7 +21,7 @@ import { Profile } from '../../auth/models/profile.model.js';
 )
 @Check('mentors_weekly_capacity_check', '(weekly_capacity > 0)')
 export class Mentor extends BaseEntity {
-  @Column({ type: 'uuid' })
+  @Column({ type: 'uuid', unique: true })
   profileId: string;
 
   @Column({ type: 'text' })

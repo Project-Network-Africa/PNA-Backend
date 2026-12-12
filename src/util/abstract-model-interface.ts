@@ -28,6 +28,11 @@ export interface RepositoryInterface<T> {
     hasNextPage: boolean;
     hasPreviousPage: boolean;
   }>;
+  count(where?: FindOptionsWhere<T>): Promise<number>;
+  upsert(
+    data: Partial<T>[],
+    conflictPaths: (keyof T & string)[],
+  ): Promise<void>;
   update(
     id: string,
     data: Partial<T>,

@@ -1,5 +1,5 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { In, IsNull, MoreThanOrEqual, Not, And, LessThan } from 'typeorm';
 import { MentorQuickScheduleMeetingDto, MentorQuickLeaveFeedbackDto } from './dto/mentor-dashboard.dto.js';
 import {
   CreateBroadcastDto,
@@ -15,10 +15,27 @@ import {
   startOfIsoWeek,
   startOfMonth,
   timeAgo,
+  toRow,
 } from './mentor.utils.js';
+import { ApplicantDetailModelAction } from '../applicant/models/applicant-detail.model.js';
+import { ApplicantProgressHistoryModelAction } from '../applicant/models/applicant-progress-history.model.js';
+import { ApplicantProjectModelAction } from '../applicant/models/applicant-project.model.js';
+import { CohortCalendarEventModelAction } from '../applicant/models/cohort-calendar-event.model.js';
+import { LearningResourceModelAction } from '../applicant/models/learning-resource.model.js';
+import { MessageModelAction } from '../applicant/models/message.model.js';
+import { NotificationModelAction } from '../applicant/models/notification.model.js';
+import { ProfileModelAction } from '../auth/models/profile.model.js';
+import { MenteePrivateNoteModelAction } from './models/mentee-private-note.model.js';
+import { MenteeSubmissionModelAction } from './models/mentee-submission.model.js';
+import { MentorActivity, MentorActivityModelAction } from './models/mentor-activity.model.js';
+import { MentorBroadcastModelAction } from './models/mentor-broadcast.model.js';
+import { MentorNoteModelAction } from './models/mentor-note.model.js';
+import { MentorSessionModelAction } from './models/mentor-session.model.js';
+import { MentorWeeklyHourModelAction } from './models/mentor-weekly-hour.model.js';
+import { Mentor, MentorModelAction } from './models/mentor.model.js';
 
 /** Set by MentorGuard on req.mentor */
-export type MentorCtx = { id: string; profile_id: string };
+export type MentorCtx = { id: string; profileId: string };
 
 const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const DEFAULT_REVIEW_CRITERIA = ['Meets brief requirements', 'Clear information hierarchy', 'Consistent component usage'];
@@ -26,127 +43,109 @@ const PRIVACY_POLICY_URL = 'https://pnafrica.com/privacy-policy';
 
 @Injectable()
 export class MentorService {
-  private supabase: SupabaseClient;
+  private readonly logger = new Logger(MentorService.name);
 
-  constructor() {
-    this.supabase = createClient(
-      process.env.SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    );
-  }
+  constructor(
+    private readonly mentors: MentorModelAction,
+    private readonly profiles: ProfileModelAction,
+    private readonly applicants: ApplicantDetailModelAction,
+    private readonly applicantProjects: ApplicantProjectModelAction,
+    private readonly progressHistory: ApplicantProgressHistoryModelAction,
+    private readonly submissions: MenteeSubmissionModelAction,
+    private readonly privateNotes: MenteePrivateNoteModelAction,
+    private readonly sessions: MentorSessionModelAction,
+    private readonly notes: MentorNoteModelAction,
+    private readonly activities: MentorActivityModelAction,
+    private readonly broadcasts: MentorBroadcastModelAction,
+    private readonly weeklyHours: MentorWeeklyHourModelAction,
+    private readonly notifications: NotificationModelAction,
+    private readonly messages: MessageModelAction,
+    private readonly cohortEvents: CohortCalendarEventModelAction,
+    private readonly resources: LearningResourceModelAction,
+  ) {}
 
   private async assertAssigned(mentorId: string, menteeId: string) {
-    const { data } = await this.supabase
-      .from('applicant_details')
-      .select('profile_id')
-      .eq('profile_id', menteeId)
-      .eq('mentor_id', mentorId)
-      .maybeSingle();
-    if (!data) throw new NotFoundException('Assigned mentee not found');
+    if (!(await this.applicants.count({ profileId: menteeId, mentorId }))) {
+      throw new NotFoundException('Assigned mentee not found');
+    }
   }
 
+  // The main write is already saved by now, so a failure here is logged: throwing would make the mentor retry it
   private async logAndNotify(
     mentorId: string,
-    activity: { title: string; type: string },
-    notification?: { profileId: string; title: string; message: string; type?: string },
+    activity: { title: string; type: MentorActivity['activityType'] },
+    notification?: { profileId: string; title: string; message: string },
   ) {
-    await Promise.all([
-      this.supabase.from('mentor_activities').insert({
-        mentor_id: mentorId,
-        activity_title: activity.title,
-        activity_type: activity.type,
-      }),
-      notification &&
-        this.supabase.from('notifications').insert({
-          profile_id: notification.profileId,
-          title: notification.title,
-          message: notification.message,
-          type: notification.type || 'mentor',
-        }),
+    const results = await Promise.allSettled([
+      this.activities.create({ mentorId, activityTitle: activity.title, activityType: activity.type }),
+      notification && this.notifications.create({ ...notification, type: 'mentor' }),
     ]);
+    for (const r of results) if (r.status === 'rejected') this.logger.error(r.reason);
   }
 
   private async responseRate(mentorId: string): Promise<number> {
-    const [{ count: total }, { count: reviewed }] = await Promise.all([
-      this.supabase.from('mentee_submissions').select('id', { count: 'exact', head: true }).eq('mentor_id', mentorId),
-      this.supabase
-        .from('mentee_submissions')
-        .select('id', { count: 'exact', head: true })
-        .eq('mentor_id', mentorId)
-        .neq('status', 'Pending Review'),
+    const [total, reviewed] = await Promise.all([
+      this.submissions.count({ mentorId }),
+      this.submissions.count({ mentorId, status: Not('Pending Review') }),
     ]);
-    return total ? Math.round(((reviewed || 0) / total) * 100) : 100;
+    return total ? Math.round((reviewed / total) * 100) : 100;
   }
 
   // ==========================================
   // DASHBOARD
   // ==========================================
   async getDashboard(mentor: MentorCtx) {
-    const nowIso = new Date().toISOString();
+    const [menteesData, reviewsData, sessionsData, responseRatePercentage, activitiesData] = await Promise.all([
+      this.applicants.findAll({ where: { mentorId: mentor.id }, relations: { profile: true, cohort: true } }),
+      this.submissions.findAll({
+        where: { mentorId: mentor.id, status: 'Pending Review' },
+        relations: { mentee: true },
+        order: { submittedAt: 'DESC' },
+      }),
+      this.sessions.findAll({
+        where: { mentorId: mentor.id, status: 'Scheduled', sessionDate: MoreThanOrEqual(new Date()) },
+        relations: { profile: true },
+        order: { sessionDate: 'ASC' },
+      }),
+      this.responseRate(mentor.id),
+      this.activities.findAll({ where: { mentorId: mentor.id }, order: { createdAt: 'DESC' }, take: 10 }),
+    ]);
 
-    const [{ data: menteesData }, { data: reviewsData }, { data: sessionsData }, responseRatePercentage, { data: activitiesData }] =
-      await Promise.all([
-        this.supabase
-          .from('applicant_details')
-          .select('profile_id, profession, completion_percentage, profiles (id, first_name, last_name, avatar_url), cohorts (id, name)')
-          .eq('mentor_id', mentor.id),
-        this.supabase
-          .from('mentee_submissions')
-          .select('id, title, submission_url, submitted_at, profiles:mentee_id (first_name, last_name)')
-          .eq('mentor_id', mentor.id)
-          .eq('status', 'Pending Review')
-          .order('submitted_at', { ascending: false }),
-        this.supabase
-          .from('mentor_sessions')
-          .select('id, session_title, session_date, meeting_link, profiles:profile_id (first_name, last_name)')
-          .eq('mentor_id', mentor.id)
-          .eq('status', 'Scheduled')
-          .gte('session_date', nowIso)
-          .order('session_date', { ascending: true }),
-        this.responseRate(mentor.id),
-        this.supabase
-          .from('mentor_activities')
-          .select('id, activity_title, activity_type, created_at')
-          .eq('mentor_id', mentor.id)
-          .order('created_at', { ascending: false })
-          .limit(10),
-      ]);
-
-    const assignedMentees = (menteesData || []).map((m: any) => ({
-      menteeId: m.profile_id,
-      name: fullName(m.profiles),
-      pic: m.profiles?.avatar_url || null,
+    const assignedMentees = menteesData.map((m) => ({
+      menteeId: m.profileId,
+      name: fullName(m.profile),
+      pic: m.profile.avatarUrl || null,
       registeredProfession: m.profession,
-      registeredCohort: m.cohorts?.name || 'Unassigned Cohort',
-      status: menteeStatus(Number(m.completion_percentage || 0)),
+      registeredCohort: m.cohort?.name || 'Unassigned Cohort',
+      status: menteeStatus(m.completionPercentage || 0),
     }));
 
-    const pendingReviews = (reviewsData || []).map((r: any) => {
-      const menteeName = fullName(r.profiles);
+    const pendingReviews = reviewsData.map((r) => {
+      const menteeName = fullName(r.mentee);
       return {
         submissionId: r.id,
         displayTitle: `${r.title} - By ${menteeName}`,
         title: r.title,
         menteeName,
-        submissionUrl: r.submission_url,
-        submittedAt: r.submitted_at,
+        submissionUrl: r.submissionUrl,
+        submittedAt: r.submittedAt,
       };
     });
 
-    const calendar = (sessionsData || []).map((s: any) => ({
+    const calendar = sessionsData.map((s) => ({
       id: s.id,
-      title: s.session_title,
-      menteeName: fullName(s.profiles),
-      date: s.session_date,
-      meetingLink: s.meeting_link,
+      title: s.sessionTitle,
+      menteeName: fullName(s.profile),
+      date: s.sessionDate,
+      meetingLink: s.meetingLink,
     }));
 
-    const recentActivity = (activitiesData || []).map((a: any) => ({
+    const recentActivity = activitiesData.map((a) => ({
       id: a.id,
-      title: a.activity_title,
-      type: a.activity_type,
-      timeAgo: timeAgo(a.created_at),
-      createdAt: a.created_at,
+      title: a.activityTitle,
+      type: a.activityType,
+      timeAgo: timeAgo(a.createdAt),
+      createdAt: a.createdAt,
     }));
 
     return {
@@ -162,46 +161,42 @@ export class MentorService {
   }
 
   async getNotifications(mentor: MentorCtx) {
-    const { data, error } = await this.supabase
-      .from('notifications')
-      .select('id, title, message, type, is_read, created_at')
-      .eq('profile_id', mentor.profile_id)
-      .order('created_at', { ascending: false })
-      .limit(50);
-    if (error) throw new BadRequestException(error.message);
+    const data = await this.notifications.findAll({
+      select: { id: true, title: true, message: true, type: true, isRead: true, createdAt: true },
+      where: { profileId: mentor.profileId },
+      order: { createdAt: 'DESC' },
+      take: 50,
+    });
 
-    const notifications = (data || []).map((n: any) => ({ ...n, timeAgo: timeAgo(n.created_at) }));
-    return { unreadCount: notifications.filter((n) => !n.is_read).length, notifications };
+    return {
+      unreadCount: data.filter((n) => !n.isRead).length,
+      notifications: data.map((n) => ({ ...toRow(n), timeAgo: timeAgo(n.createdAt) })),
+    };
   }
 
   // ==========================================
   // ASSIGNED MENTEES
   // ==========================================
   async getAssignedMenteesTable(mentor: MentorCtx, status?: 'on_track' | 'needs_attention') {
-    const { data: menteesData, error } = await this.supabase
-      .from('applicant_details')
-      .select('profile_id, profession, completion_percentage, profiles (id, first_name, last_name, avatar_url, updated_at)')
-      .eq('mentor_id', mentor.id);
-
-    if (error) throw new BadRequestException(error.message);
+    const menteesData = await this.applicants.findAll({
+      where: { mentorId: mentor.id },
+      relations: { profile: true },
+    });
 
     const mentees = await Promise.all(
-      (menteesData || []).map(async (m: any) => {
-        const { data: latestMsg } = await this.supabase
-          .from('messages')
-          .select('created_at')
-          .or(`sender_id.eq.${m.profile_id},recipient_id.eq.${m.profile_id}`)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle();
+      menteesData.map(async (m) => {
+        const latestMsg = await this.messages.findOne({
+          where: [{ senderId: m.profileId }, { recipientId: m.profileId }],
+          order: { createdAt: 'DESC' },
+        });
 
         return {
-          menteeId: m.profile_id,
-          pic: m.profiles?.avatar_url || null,
-          name: fullName(m.profiles),
+          menteeId: m.profileId,
+          pic: m.profile.avatarUrl || null,
+          name: fullName(m.profile),
           program: m.profession,
-          status: menteeStatus(Number(m.completion_percentage || 0)),
-          lastActivity: timeAgo(latestMsg?.created_at || m.profiles?.updated_at),
+          status: menteeStatus(m.completionPercentage || 0),
+          lastActivity: timeAgo(latestMsg?.createdAt || m.profile.updatedAt),
         };
       }),
     );
@@ -211,44 +206,35 @@ export class MentorService {
   }
 
   async getMenteeDetail(mentor: MentorCtx, menteeId: string) {
-    const { data: detail, error } = await this.supabase
-      .from('applicant_details')
-      .select('profile_id, profession, completion_percentage, profiles (id, first_name, last_name, avatar_url), cohorts (id, name, start_date, end_date)')
-      .eq('profile_id', menteeId)
-      .eq('mentor_id', mentor.id)
-      .maybeSingle();
+    const detail = await this.applicants.findOne({
+      where: { profileId: menteeId, mentorId: mentor.id },
+      relations: { profile: true, cohort: true },
+    });
+    if (!detail) throw new NotFoundException('Assigned mentee not found');
 
-    if (error || !detail) throw new NotFoundException('Assigned mentee not found');
-
-    const [{ data: projectsData }, { data: notesData }] = await Promise.all([
-      this.supabase.from('applicant_projects').select('project_id, status, projects (id, name)').eq('profile_id', menteeId),
-      this.supabase
-        .from('mentee_private_notes')
-        .select('id, note, created_at')
-        .eq('mentee_id', menteeId)
-        .eq('mentor_id', mentor.id)
-        .order('created_at', { ascending: false }),
+    const [projects, privateNotes] = await Promise.all([
+      this.applicantProjects.findAll({ where: { profileId: menteeId }, relations: { project: true } }),
+      this.privateNotes.findAll({ where: { menteeId, mentorId: mentor.id }, order: { createdAt: 'DESC' } }),
     ]);
 
-    const cohort = detail.cohorts as any;
-    const weeks = cohortWeeks(cohort?.start_date, cohort?.end_date);
+    const weeks = cohortWeeks(detail.cohort?.startDate, detail.cohort?.endDate);
 
     return {
-      menteeId: detail.profile_id,
-      pic: (detail.profiles as any)?.avatar_url || null,
-      name: fullName(detail.profiles as any),
+      menteeId: detail.profileId,
+      pic: detail.profile.avatarUrl || null,
+      name: fullName(detail.profile),
       registeredProfession: detail.profession,
-      cohort: cohort?.name || 'Active Cohort',
-      cohortProgressPercentage: Number(detail.completion_percentage || 0),
+      cohort: detail.cohort?.name || 'Active Cohort',
+      cohortProgressPercentage: detail.completionPercentage || 0,
       currentWeek: weeks?.currentWeek ?? null,
       totalWeeks: weeks?.totalWeeks ?? null,
-      messageRoute: `/mentor/messages/${detail.profile_id}`,
-      projects: (projectsData || []).map((p: any) => ({
-        projectId: p.project_id,
-        projectName: p.projects?.name || 'Cohort Project',
+      messageRoute: `/mentor/messages/${detail.profileId}`,
+      projects: projects.map((p) => ({
+        projectId: p.projectId,
+        projectName: p.project.name || 'Cohort Project',
         status: p.status === 'Completed' ? 'Completed' : 'In Review',
       })),
-      privateNotes: (notesData || []).map((n: any) => ({ id: n.id, note: n.note, createdAt: n.created_at })),
+      privateNotes: privateNotes.map((n) => ({ id: n.id, note: n.note, createdAt: n.createdAt })),
     };
   }
 
@@ -256,37 +242,25 @@ export class MentorService {
   // MENTEE ANALYTICS
   // ==========================================
   async getAnalytics(mentor: MentorCtx) {
-    const [{ data: menteesData }, { data: mentorRow }, responseRatePercentage, { data: reviewed }] = await Promise.all([
-      this.supabase
-        .from('applicant_details')
-        .select('profile_id, completion_percentage, profiles (first_name, last_name)')
-        .eq('mentor_id', mentor.id),
-      this.supabase.from('mentors').select('rating, ratings_count').eq('id', mentor.id).single(),
+    const [mentees, mentorRow, responseRatePercentage, reviewed] = await Promise.all([
+      this.applicants.findAll({ where: { mentorId: mentor.id }, relations: { profile: true } }),
+      this.mentors.findById(mentor.id),
       this.responseRate(mentor.id),
-      this.supabase
-        .from('mentee_submissions')
-        .select('submitted_at, reviewed_at')
-        .eq('mentor_id', mentor.id)
-        .not('reviewed_at', 'is', null),
+      this.submissions.findAll({ where: { mentorId: mentor.id, reviewedAt: Not(IsNull()) } }),
     ]);
 
-    const mentees = menteesData || [];
-    const ids = mentees.map((m: any) => m.profile_id);
-    const { data: history } = ids.length
-      ? await this.supabase
-          .from('applicant_progress_history')
-          .select('profile_id, old_percentage, new_percentage, recorded_at')
-          .in('profile_id', ids)
-          .order('recorded_at', { ascending: true })
-      : { data: [] as any[] };
+    const history = await this.progressHistory.findAll({
+      where: { profileId: In(mentees.map((m) => m.profileId)) },
+      order: { recordedAt: 'ASC' },
+    });
 
     const monthStart = startOfMonth(new Date());
-    const progress = mentees.map((m: any) => {
-      const current = Number(m.completion_percentage || 0);
-      const rows = (history || []).filter((h: any) => h.profile_id === m.profile_id);
+    const progress = mentees.map((m) => {
+      const current = m.completionPercentage || 0;
+      const rows = history.filter((h) => h.profileId === m.profileId);
       return {
-        menteeId: m.profile_id,
-        name: fullName(m.profiles),
+        menteeId: m.profileId,
+        name: fullName(m.profile),
         completionPercentage: current,
         changeThisMonth: monthlyProgressDelta(rows, current, monthStart),
       };
@@ -296,19 +270,17 @@ export class MentorService {
       ? Math.round(progress.reduce((s, p) => s + p.completionPercentage, 0) / progress.length)
       : 0;
 
-    const reviewDays = (reviewed || []).map(
-      (r: any) => (new Date(r.reviewed_at).getTime() - new Date(r.submitted_at).getTime()) / 86400000,
-    );
+    const reviewDays = reviewed.map((r) => (r.reviewedAt!.getTime() - r.submittedAt.getTime()) / 86400000);
     const avgDaysToReview = reviewDays.length
       ? Math.round((reviewDays.reduce((s, d) => s + d, 0) / reviewDays.length) * 10) / 10
       : null;
 
-    const ratingsCount = Number(mentorRow?.ratings_count || 0);
+    const ratingsCount = mentorRow?.ratingsCount || 0;
 
     return {
       avgCompletionRate,
       // null until at least one mentee has rated (column default is a placeholder, not a real rating)
-      avgMenteeSatisfaction: ratingsCount ? Number(Number(mentorRow!.rating).toFixed(1)) : null,
+      avgMenteeSatisfaction: ratingsCount ? Number(mentorRow!.rating.toFixed(1)) : null,
       ratingsCount,
       responseRatePercentage,
       avgDaysToReview,
@@ -320,87 +292,74 @@ export class MentorService {
   // REVIEWS QUEUE + PROJECT VALIDATION
   // ==========================================
   async getReviewQueue(mentor: MentorCtx) {
-    const { data, error } = await this.supabase
-      .from('mentee_submissions')
-      .select('id, title, submitted_at, due_at, profiles:mentee_id (first_name, last_name)')
-      .eq('mentor_id', mentor.id)
-      .eq('status', 'Pending Review')
-      .order('submitted_at', { ascending: false });
-    if (error) throw new BadRequestException(error.message);
+    const reviews = await this.submissions.findAll({
+      where: { mentorId: mentor.id, status: 'Pending Review' },
+      relations: { mentee: true },
+      order: { submittedAt: 'DESC' },
+    });
 
     return {
-      reviews: (data || []).map((r: any) => ({
+      reviews: reviews.map((r) => ({
         submissionId: r.id,
         title: r.title,
-        menteeName: fullName(r.profiles),
-        submittedAt: r.submitted_at,
-        submittedAgo: timeAgo(r.submitted_at),
-        dueAt: r.due_at,
+        menteeName: fullName(r.mentee),
+        submittedAt: r.submittedAt,
+        submittedAgo: timeAgo(r.submittedAt),
+        dueAt: r.dueAt,
       })),
     };
   }
 
   async getReview(mentor: MentorCtx, submissionId: string) {
-    const { data: s } = await this.supabase
-      .from('mentee_submissions')
-      .select('id, title, submission_url, status, submitted_at, due_at, review_feedback, review_criteria, reviewed_at, mentee_id, profiles:mentee_id (first_name, last_name)')
-      .eq('id', submissionId)
-      .eq('mentor_id', mentor.id)
-      .maybeSingle();
+    const s = await this.submissions.findOne({
+      where: { id: submissionId, mentorId: mentor.id },
+      relations: { mentee: true },
+    });
     if (!s) throw new NotFoundException('Submission not found');
 
     return {
       submissionId: s.id,
       title: s.title,
-      submissionUrl: s.submission_url,
+      submissionUrl: s.submissionUrl,
       status: s.status,
-      menteeId: s.mentee_id,
-      menteeName: fullName(s.profiles as any),
-      submittedAt: s.submitted_at,
-      dueAt: s.due_at,
+      menteeId: s.menteeId,
+      menteeName: fullName(s.mentee),
+      submittedAt: s.submittedAt,
+      dueAt: s.dueAt,
       criteria: DEFAULT_REVIEW_CRITERIA,
-      checkedCriteria: s.review_criteria || [],
-      feedback: s.review_feedback,
-      reviewedAt: s.reviewed_at,
+      checkedCriteria: s.reviewCriteria || [],
+      feedback: s.reviewFeedback,
+      reviewedAt: s.reviewedAt,
     };
   }
 
   async decideReview(mentor: MentorCtx, submissionId: string, dto: ReviewDecisionDto) {
-    const { data: submission } = await this.supabase
-      .from('mentee_submissions')
-      .select('id, title, mentee_id, project_id')
-      .eq('id', submissionId)
-      .eq('mentor_id', mentor.id)
-      .maybeSingle();
+    const submission = await this.submissions.findOne({ where: { id: submissionId, mentorId: mentor.id } });
     if (!submission) throw new NotFoundException('Submission not found');
 
     const approved = dto.decision === 'approve';
-    const { error } = await this.supabase
-      .from('mentee_submissions')
-      .update({
-        status: approved ? 'Validated' : 'Changes Requested',
-        review_feedback: dto.feedback ?? null,
-        review_criteria: dto.criteria ?? [],
-        reviewed_at: new Date().toISOString(),
-      })
-      .eq('id', submissionId);
-    if (error) throw new BadRequestException(error.message);
 
-    // Approving a project submission completes the mentee's project (what quick-actions/validate-project did)
-    if (approved && submission.project_id) {
-      const { error: projErr } = await this.supabase
-        .from('applicant_projects')
-        .update({ status: 'Completed' })
-        .eq('profile_id', submission.mentee_id)
-        .eq('project_id', submission.project_id);
-      if (projErr) throw new BadRequestException(projErr.message);
+    // Approving a project submission completes the mentee's project. Done first, so if it fails
+    // the submission stays in the queue and the mentor can retry.
+    if (approved && submission.projectId) {
+      await this.applicantProjects.updateMany(
+        { profileId: submission.menteeId, projectId: submission.projectId },
+        { status: 'Completed' },
+      );
     }
+
+    await this.submissions.update(submissionId, {
+      status: approved ? 'Validated' : 'Changes Requested',
+      reviewFeedback: dto.feedback ?? null,
+      reviewCriteria: dto.criteria ?? [],
+      reviewedAt: new Date(),
+    });
 
     await this.logAndNotify(
       mentor.id,
       { title: `${approved ? 'Approved' : 'Requested changes on'}: ${submission.title}`, type: approved ? 'Validation' : 'Review' },
       {
-        profileId: submission.mentee_id,
+        profileId: submission.menteeId,
         title: approved ? 'Submission Approved' : 'Changes Requested',
         message: approved
           ? `Your mentor approved "${submission.title}".${dto.feedback ? ` ${dto.feedback}` : ''}`
@@ -415,21 +374,20 @@ export class MentorService {
   // FEEDBACK
   // ==========================================
   async getFeedbackHistory(mentor: MentorCtx) {
-    const { data, error } = await this.supabase
-      .from('mentor_notes')
-      .select('id, note, created_at, profile_id, profiles:profile_id (first_name, last_name)')
-      .eq('mentor_id', mentor.id)
-      .order('created_at', { ascending: false })
-      .limit(100);
-    if (error) throw new BadRequestException(error.message);
+    const feedback = await this.notes.findAll({
+      where: { mentorId: mentor.id },
+      relations: { profile: true },
+      order: { createdAt: 'DESC' },
+      take: 100,
+    });
 
     return {
-      feedback: (data || []).map((f: any) => ({
+      feedback: feedback.map((f) => ({
         id: f.id,
-        menteeId: f.profile_id,
-        menteeName: fullName(f.profiles),
+        menteeId: f.profileId,
+        menteeName: fullName(f.profile),
         note: f.note,
-        createdAt: f.created_at,
+        createdAt: f.createdAt,
       })),
     };
   }
@@ -437,12 +395,7 @@ export class MentorService {
   async leaveFeedback(mentor: MentorCtx, dto: MentorQuickLeaveFeedbackDto) {
     await this.assertAssigned(mentor.id, dto.menteeId);
 
-    const { data, error } = await this.supabase
-      .from('mentor_notes')
-      .insert({ mentor_id: mentor.id, profile_id: dto.menteeId, note: dto.note })
-      .select()
-      .single();
-    if (error) throw new BadRequestException(error.message);
+    const feedback = await this.notes.create({ mentorId: mentor.id, profileId: dto.menteeId, note: dto.note });
 
     await this.logAndNotify(
       mentor.id,
@@ -450,7 +403,7 @@ export class MentorService {
       { profileId: dto.menteeId, title: 'New Mentor Feedback', message: dto.note },
     );
 
-    return { message: 'Feedback left successfully', feedback: data };
+    return { message: 'Feedback left successfully', feedback: toRow(feedback) };
   }
 
   // ==========================================
@@ -459,19 +412,14 @@ export class MentorService {
   async scheduleSession(mentor: MentorCtx, dto: MentorQuickScheduleMeetingDto) {
     await this.assertAssigned(mentor.id, dto.menteeId);
 
-    const { data, error } = await this.supabase
-      .from('mentor_sessions')
-      .insert({
-        mentor_id: mentor.id,
-        profile_id: dto.menteeId,
-        session_title: dto.sessionTitle,
-        session_date: dto.sessionDate,
-        status: 'Scheduled',
-        meeting_link: dto.meetingLink || 'https://meet.google.com/pna-mentorship',
-      })
-      .select()
-      .single();
-    if (error) throw new BadRequestException(error.message);
+    const session = await this.sessions.create({
+      mentorId: mentor.id,
+      profileId: dto.menteeId,
+      sessionTitle: dto.sessionTitle,
+      sessionDate: new Date(dto.sessionDate),
+      status: 'Scheduled',
+      meetingLink: dto.meetingLink || 'https://meet.google.com/pna-mentorship',
+    });
 
     await this.logAndNotify(
       mentor.id,
@@ -483,64 +431,54 @@ export class MentorService {
       },
     );
 
-    return { message: 'Meeting scheduled successfully', session: data };
+    return { message: 'Meeting scheduled successfully', session: toRow(session) };
   }
 
   async getCalendar(mentor: MentorCtx) {
     const now = new Date();
-    const nowIso = now.toISOString();
-    const todayIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
-    const [{ data: sessions }, { data: reviews }, { data: mentees }] = await Promise.all([
-      this.supabase
-        .from('mentor_sessions')
-        .select('id, session_title, session_date, meeting_link, profiles:profile_id (first_name, last_name)')
-        .eq('mentor_id', mentor.id)
-        .eq('status', 'Scheduled')
-        .gte('session_date', nowIso),
-      this.supabase
-        .from('mentee_submissions')
-        .select('id, title, due_at, profiles:mentee_id (first_name, last_name)')
-        .eq('mentor_id', mentor.id)
-        .eq('status', 'Pending Review')
-        .gte('due_at', todayIso),
-      this.supabase.from('applicant_details').select('cohort_id').eq('mentor_id', mentor.id),
+    const [sessions, reviews, mentees] = await Promise.all([
+      this.sessions.findAll({
+        where: { mentorId: mentor.id, status: 'Scheduled', sessionDate: MoreThanOrEqual(now) },
+        relations: { profile: true },
+      }),
+      this.submissions.findAll({
+        where: { mentorId: mentor.id, status: 'Pending Review', dueAt: MoreThanOrEqual(today) },
+        relations: { mentee: true },
+      }),
+      this.applicants.findAll({ where: { mentorId: mentor.id, cohortId: Not(IsNull()) } }),
     ]);
 
-    const cohortIds = [...new Set((mentees || []).map((m: any) => m.cohort_id).filter(Boolean))];
-    const { data: events } = cohortIds.length
-      ? await this.supabase
-          .from('cohort_calendar_events')
-          .select('id, title, event_type, event_date, description')
-          .in('cohort_id', cohortIds)
-          .gte('event_date', nowIso)
-      : { data: [] as any[] };
+    const events = await this.cohortEvents.findAll({
+      where: { cohortId: In(mentees.map((m) => m.cohortId)), eventDate: MoreThanOrEqual(now) },
+    });
 
     const items = [
-      ...(sessions || []).map((s: any) => ({
+      ...sessions.map((s) => ({
         id: s.id,
         type: 'meeting',
-        title: s.session_title,
-        menteeName: fullName(s.profiles),
-        date: s.session_date,
-        meetingLink: s.meeting_link,
+        title: s.sessionTitle,
+        menteeName: fullName(s.profile),
+        date: s.sessionDate,
+        meetingLink: s.meetingLink,
       })),
-      ...(reviews || []).map((r: any) => ({
+      ...reviews.map((r) => ({
         id: r.id,
         type: 'review_due',
         title: `${r.title} review due`,
-        menteeName: fullName(r.profiles),
-        date: r.due_at,
+        menteeName: fullName(r.mentee),
+        date: r.dueAt!,
       })),
-      ...(events || []).map((e: any) => ({
+      ...events.map((e) => ({
         id: e.id,
         type: 'event',
         title: e.title,
-        eventType: e.event_type,
+        eventType: e.eventType,
         description: e.description,
-        date: e.event_date,
+        date: e.eventDate,
       })),
-    ].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    ].sort((a, b) => a.date.getTime() - b.date.getTime());
 
     return { items };
   }
@@ -552,37 +490,31 @@ export class MentorService {
     const weekStart = startOfIsoWeek(new Date());
     const weekEnd = new Date(weekStart.getTime() + 7 * 86400000);
 
-    const [{ data: rows, error }, { data: mentorRow }, { count: booked }] = await Promise.all([
-      this.supabase
-        .from('mentor_weekly_hours')
-        .select('day_of_week, start_time, end_time, enabled')
-        .eq('mentor_id', mentor.id),
-      this.supabase.from('mentors').select('weekly_capacity').eq('id', mentor.id).single(),
-      this.supabase
-        .from('mentor_sessions')
-        .select('id', { count: 'exact', head: true })
-        .eq('mentor_id', mentor.id)
-        .in('status', ['Scheduled', 'In Session', 'Completed'])
-        .gte('session_date', weekStart.toISOString())
-        .lt('session_date', weekEnd.toISOString()),
+    const [rows, mentorRow, booked] = await Promise.all([
+      this.weeklyHours.findAll({ where: { mentorId: mentor.id } }),
+      this.mentors.findById(mentor.id),
+      this.sessions.count({
+        mentorId: mentor.id,
+        status: In(['Scheduled', 'In Session', 'Completed']),
+        sessionDate: And(MoreThanOrEqual(weekStart), LessThan(weekEnd)),
+      }),
     ]);
-    if (error) throw new BadRequestException(error.message);
 
-    const byDay = new Map((rows || []).map((r: any) => [r.day_of_week, r]));
+    const byDay = new Map(rows.map((r) => [r.dayOfWeek, r]));
     const weeklyHours = DAY_NAMES.map((dayName, i) => {
-      const r: any = byDay.get(i + 1);
+      const r = byDay.get(i + 1);
       return {
         day: i + 1,
         dayName,
         enabled: Boolean(r?.enabled),
-        startTime: r?.start_time?.slice(0, 5) ?? null,
-        endTime: r?.end_time?.slice(0, 5) ?? null,
+        startTime: r?.startTime?.slice(0, 5) ?? null,
+        endTime: r?.endTime?.slice(0, 5) ?? null,
       };
     });
 
     return {
       weeklyHours,
-      weeklyCapacity: { booked: booked || 0, capacity: Number(mentorRow?.weekly_capacity || 10) },
+      weeklyCapacity: { booked, capacity: mentorRow?.weeklyCapacity || 10 },
     };
   }
 
@@ -593,19 +525,18 @@ export class MentorService {
       }
     }
 
-    const nowIso = new Date().toISOString();
-    const { error } = await this.supabase.from('mentor_weekly_hours').upsert(
-      dto.days.map((d) => ({
-        mentor_id: mentor.id,
-        day_of_week: d.day,
-        enabled: d.enabled,
-        start_time: d.enabled ? d.startTime : null,
-        end_time: d.enabled ? d.endTime : null,
-        updated_at: nowIso,
-      })),
-      { onConflict: 'mentor_id,day_of_week' },
-    );
-    if (error) throw new BadRequestException(error.message);
+    if (dto.days.length) {
+      await this.weeklyHours.upsert(
+        dto.days.map((d) => ({
+          mentorId: mentor.id,
+          dayOfWeek: d.day,
+          enabled: d.enabled,
+          startTime: d.enabled ? d.startTime : null,
+          endTime: d.enabled ? d.endTime : null,
+        })),
+        ['mentorId', 'dayOfWeek'],
+      );
+    }
 
     return this.getAvailability(mentor);
   }
@@ -614,65 +545,62 @@ export class MentorService {
   // COHORT BROADCAST
   // ==========================================
   async getBroadcasts(mentor: MentorCtx) {
-    const [{ data, error }, { count }] = await Promise.all([
-      this.supabase
-        .from('mentor_broadcasts')
-        .select('id, message, recipients_count, created_at')
-        .eq('mentor_id', mentor.id)
-        .order('created_at', { ascending: false })
-        .limit(50),
-      this.supabase.from('applicant_details').select('profile_id', { count: 'exact', head: true }).eq('mentor_id', mentor.id),
+    const [broadcasts, assignedMenteesCount] = await Promise.all([
+      this.broadcasts.findAll({ where: { mentorId: mentor.id }, order: { createdAt: 'DESC' }, take: 50 }),
+      this.applicants.count({ mentorId: mentor.id }),
     ]);
-    if (error) throw new BadRequestException(error.message);
 
     return {
-      assignedMenteesCount: count || 0,
-      broadcasts: (data || []).map((b: any) => ({
+      assignedMenteesCount,
+      broadcasts: broadcasts.map((b) => ({
         id: b.id,
         message: b.message,
-        recipientsCount: b.recipients_count,
-        createdAt: b.created_at,
-        timeAgo: timeAgo(b.created_at),
+        recipientsCount: b.recipientsCount,
+        createdAt: b.createdAt,
+        timeAgo: timeAgo(b.createdAt),
       })),
     };
   }
 
   async sendBroadcast(mentor: MentorCtx, dto: CreateBroadcastDto) {
-    const { data: mentees } = await this.supabase.from('applicant_details').select('profile_id').eq('mentor_id', mentor.id);
-    if (!mentees?.length) throw new BadRequestException('You have no assigned mentees to broadcast to');
+    const mentees = await this.applicants.findAll({ where: { mentorId: mentor.id } });
+    if (!mentees.length) throw new BadRequestException('You have no assigned mentees to broadcast to');
 
-    const { data: broadcast, error } = await this.supabase
-      .from('mentor_broadcasts')
-      .insert({ mentor_id: mentor.id, message: dto.message, recipients_count: mentees.length })
-      .select()
-      .single();
-    if (error) throw new BadRequestException(error.message);
-
-    const { error: notifyErr } = await this.supabase.from('notifications').insert(
-      mentees.map((m: any) => ({ profile_id: m.profile_id, title: 'Message from your mentor', message: dto.message, type: 'mentor' })),
+    const broadcast = await this.broadcasts.create({
+      mentorId: mentor.id,
+      message: dto.message,
+      recipientsCount: mentees.length,
+    });
+    await this.notifications.createMany(
+      mentees.map((m) => ({
+        profileId: m.profileId,
+        title: 'Message from your mentor',
+        message: dto.message,
+        type: 'mentor' as const,
+      })),
     );
-    if (notifyErr) throw new BadRequestException(notifyErr.message);
 
     await this.logAndNotify(mentor.id, { title: `Sent broadcast to ${mentees.length} mentees`, type: 'Broadcast' });
 
-    return { message: 'Broadcast sent', broadcast };
+    return { message: 'Broadcast sent', broadcast: toRow(broadcast) };
   }
 
   // ==========================================
   // RESOURCE LIBRARY
   // ==========================================
   async getResources() {
-    const { data, error } = await this.supabase
-      .from('learning_resources')
-      .select('id, title, description, file_type, file_url, category')
-      .eq('audience', 'mentor')
-      .order('title', { ascending: true });
-    if (error) throw new BadRequestException(error.message);
+    const data = await this.resources.findAll({ where: { audience: 'mentor' }, order: { title: 'ASC' } });
 
     const groups = new Map<string, any[]>();
-    for (const r of data || []) {
+    for (const r of data) {
       if (!groups.has(r.category)) groups.set(r.category, []);
-      groups.get(r.category)!.push({ id: r.id, title: r.title, description: r.description, fileType: r.file_type, downloadUrl: r.file_url });
+      groups.get(r.category)!.push({
+        id: r.id,
+        title: r.title,
+        description: r.description,
+        fileType: r.fileType,
+        downloadUrl: r.fileUrl,
+      });
     }
     return { categories: [...groups].map(([category, resources]) => ({ category, resources })) };
   }
@@ -681,62 +609,54 @@ export class MentorService {
   // SETTINGS
   // ==========================================
   async getSettings(mentor: MentorCtx) {
-    const [{ data: profile }, { data: mentorRow }] = await Promise.all([
-      this.supabase.from('profiles').select('first_name, last_name, email').eq('id', mentor.profile_id).single(),
-      this.supabase.from('mentors').select('weekly_capacity, show_profile_to_mentees').eq('id', mentor.id).single(),
+    const [profile, mentorRow] = await Promise.all([
+      this.profiles.findById(mentor.profileId),
+      this.mentors.findById(mentor.id),
     ]);
 
     return {
       fullName: fullName(profile),
       email: profile?.email ?? null, // read-only
-      weeklyCapacity: mentorRow?.weekly_capacity ?? 10,
-      showProfileToMentees: mentorRow?.show_profile_to_mentees ?? true,
+      weeklyCapacity: mentorRow?.weeklyCapacity ?? 10,
+      showProfileToMentees: mentorRow?.showProfileToMentees ?? true,
       privacyPolicyUrl: PRIVACY_POLICY_URL,
     };
   }
 
   async updateSettings(mentor: MentorCtx, dto: UpdateMentorSettingsDto) {
-    const nowIso = new Date().toISOString();
-
     if (dto.fullName !== undefined) {
-      const [first, ...rest] = dto.fullName.trim().split(/\s+/);
-      const { error } = await this.supabase
-        .from('profiles')
-        .update({ first_name: first, last_name: rest.join(' '), updated_at: nowIso })
-        .eq('id', mentor.profile_id);
-      if (error) throw new BadRequestException(error.message);
+      const [firstName, ...rest] = dto.fullName.trim().split(/\s+/);
+      await this.profiles.update(mentor.profileId, { firstName, lastName: rest.join(' ') });
     }
 
-    const mentorPatch: Record<string, unknown> = {};
-    if (dto.weeklyCapacity !== undefined) mentorPatch.weekly_capacity = dto.weeklyCapacity;
-    if (dto.showProfileToMentees !== undefined) mentorPatch.show_profile_to_mentees = dto.showProfileToMentees;
-    if (Object.keys(mentorPatch).length) {
-      const { error } = await this.supabase.from('mentors').update(mentorPatch).eq('id', mentor.id);
-      if (error) throw new BadRequestException(error.message);
-    }
+    const patch: Partial<Mentor> = {};
+    if (dto.weeklyCapacity !== undefined) patch.weeklyCapacity = dto.weeklyCapacity;
+    if (dto.showProfileToMentees !== undefined) patch.showProfileToMentees = dto.showProfileToMentees;
+    if (Object.keys(patch).length) await this.mentors.update(mentor.id, patch);
 
     return this.getSettings(mentor);
   }
 
   async downloadMyData(mentor: MentorCtx) {
+    const mine = { where: { mentorId: mentor.id } };
     const [profile, mentorRow, sessions, feedback, broadcasts, weeklyHours] = await Promise.all([
-      this.supabase.from('profiles').select('*').eq('id', mentor.profile_id).single(),
-      this.supabase.from('mentors').select('*').eq('id', mentor.id).single(),
-      this.supabase.from('mentor_sessions').select('*').eq('mentor_id', mentor.id),
-      this.supabase.from('mentor_notes').select('*').eq('mentor_id', mentor.id),
-      this.supabase.from('mentor_broadcasts').select('*').eq('mentor_id', mentor.id),
-      this.supabase.from('mentor_weekly_hours').select('*').eq('mentor_id', mentor.id),
+      this.profiles.findById(mentor.profileId),
+      this.mentors.findById(mentor.id),
+      this.sessions.findAll(mine),
+      this.notes.findAll(mine),
+      this.broadcasts.findAll(mine),
+      this.weeklyHours.findAll(mine),
     ]);
 
     return {
       message: 'User data compiled successfully for download',
       exportData: {
-        profile: profile.data,
-        mentor: mentorRow.data,
-        sessions: sessions.data,
-        feedback: feedback.data,
-        broadcasts: broadcasts.data,
-        weeklyHours: weeklyHours.data,
+        profile: profile && toRow(profile),
+        mentor: mentorRow && toRow(mentorRow),
+        sessions: sessions.map(toRow),
+        feedback: feedback.map(toRow),
+        broadcasts: broadcasts.map(toRow),
+        weeklyHours: weeklyHours.map(toRow),
         exportedAt: new Date().toISOString(),
       },
     };

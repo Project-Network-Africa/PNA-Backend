@@ -1,31 +1,24 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { MentorModelAction } from '../../mentor/models/mentor.model.js';
 
 // Use after JwtAuthGuard. Checks the mentors table (not the JWT role claim, which signup lets users pick)
-// and attaches req.mentor = { id, profile_id }.
+// and attaches req.mentor = { id, profileId }.
 @Injectable()
 export class MentorGuard implements CanActivate {
-  private supabase: SupabaseClient = createClient(
-    process.env.SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  );
+  constructor(private readonly mentors: MentorModelAction) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
     const userId = req.user?.id;
     if (!userId) throw new UnauthorizedException();
 
-    const { data: mentor } = await this.supabase
-      .from('mentors')
-      .select('id, profile_id, is_active, verification_status')
-      .eq('profile_id', userId)
-      .maybeSingle();
+    const mentor = await this.mentors.findOne({ where: { profileId: userId } });
 
-    if (!mentor || mentor.is_active === false || mentor.verification_status !== 'Approved') {
+    if (!mentor?.isActive || mentor.verificationStatus !== 'Approved') {
       throw new ForbiddenException('Mentor access only');
     }
 
-    req.mentor = { id: mentor.id, profile_id: mentor.profile_id };
+    req.mentor = { id: mentor.id, profileId: mentor.profileId };
     return true;
   }
 }

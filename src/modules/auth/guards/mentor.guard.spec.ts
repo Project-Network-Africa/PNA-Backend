@@ -2,10 +2,7 @@ import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { MentorGuard } from './mentor.guard.js';
 
 function guardReturning(mentor: any) {
-  const guard = new MentorGuard();
-  const query = { select: () => query, eq: () => query, maybeSingle: async () => ({ data: mentor }) };
-  (guard as any).supabase = { from: () => query };
-  return guard;
+  return new MentorGuard({ findOne: async () => mentor } as any);
 }
 
 function ctx(req: any) {
@@ -22,16 +19,16 @@ describe('MentorGuard', () => {
   });
 
   it('rejects inactive or unapproved mentors', async () => {
-    const inactive = guardReturning({ id: 'm1', profile_id: 'u1', is_active: false, verification_status: 'Approved' });
-    const pending = guardReturning({ id: 'm1', profile_id: 'u1', is_active: true, verification_status: 'Pending' });
+    const inactive = guardReturning({ id: 'm1', profileId: 'u1', isActive: false, verificationStatus: 'Approved' });
+    const pending = guardReturning({ id: 'm1', profileId: 'u1', isActive: true, verificationStatus: 'Pending' });
     await expect(inactive.canActivate(ctx({ user: { id: 'u1' } }))).rejects.toBeInstanceOf(ForbiddenException);
     await expect(pending.canActivate(ctx({ user: { id: 'u1' } }))).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('allows approved active mentors and attaches req.mentor', async () => {
     const req: any = { user: { id: 'u1' } };
-    const guard = guardReturning({ id: 'm1', profile_id: 'u1', is_active: true, verification_status: 'Approved' });
+    const guard = guardReturning({ id: 'm1', profileId: 'u1', isActive: true, verificationStatus: 'Approved' });
     await expect(guard.canActivate(ctx(req))).resolves.toBe(true);
-    expect(req.mentor).toEqual({ id: 'm1', profile_id: 'u1' });
+    expect(req.mentor).toEqual({ id: 'm1', profileId: 'u1' });
   });
 });

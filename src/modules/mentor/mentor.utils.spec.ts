@@ -1,19 +1,19 @@
-import { cohortWeeks, menteeStatus, monthlyProgressDelta, startOfIsoWeek } from './mentor.utils.js';
+import { cohortWeeks, menteeStatus, monthlyProgressDelta, startOfIsoWeek, toRow } from './mentor.utils.js';
 
 const month = new Date('2026-08-01T00:00:00Z');
 
 describe('monthlyProgressDelta', () => {
   it('uses the last value recorded before the month as baseline', () => {
     const rows = [
-      { old_percentage: 0, new_percentage: 50, recorded_at: '2026-07-10T00:00:00Z' },
-      { old_percentage: 50, new_percentage: 56, recorded_at: '2026-07-30T00:00:00Z' },
-      { old_percentage: 56, new_percentage: 68, recorded_at: '2026-08-05T00:00:00Z' },
+      { oldPercentage: 0, newPercentage: 50, recordedAt: new Date('2026-07-10T00:00:00Z') },
+      { oldPercentage: 50, newPercentage: 56, recordedAt: new Date('2026-07-30T00:00:00Z') },
+      { oldPercentage: 56, newPercentage: 68, recordedAt: new Date('2026-08-05T00:00:00Z') },
     ];
     expect(monthlyProgressDelta(rows, 68, month)).toBe(12);
   });
 
   it('falls back to the old value of the first change this month', () => {
-    const rows = [{ old_percentage: 45, new_percentage: 41, recorded_at: '2026-08-03T00:00:00Z' }];
+    const rows = [{ oldPercentage: 45, newPercentage: 41, recordedAt: new Date('2026-08-03T00:00:00Z') }];
     expect(monthlyProgressDelta(rows, 41, month)).toBe(-4);
   });
 
@@ -42,5 +42,11 @@ describe('menteeStatus', () => {
   it('flags below 40% as needing attention', () => {
     expect(menteeStatus(39)).toBe('Needs Attention');
     expect(menteeStatus(40)).toBe('On Track');
+  });
+});
+
+describe('toRow', () => {
+  it('keeps the snake_case keys the frontend reads', () => {
+    expect(toRow({ id: '1', isRead: false, createdAt: null })).toEqual({ id: '1', is_read: false, created_at: null });
   });
 });
