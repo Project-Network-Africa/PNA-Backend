@@ -12,10 +12,7 @@ import { authEntities, authModelActions } from './models/index.js';
   imports: [
     TypeOrmModule.forFeature(authEntities),
     EmailModule, // Provides EmailService
-    JwtModule.register({
-      secret: process.env.JWT_SECRET || 'your_super_secret_jwt_key_here',
-      signOptions: { expiresIn: (process.env.JWT_EXPIRATION || '7d') as any },
-    }),
+    JwtModule.register({}), // AuthService passes JWT_SECRET itself: no default, so a missing secret fails
   ],
   controllers: [AuthController],
   providers: [AuthService, JwtStrategy, ...authModelActions],

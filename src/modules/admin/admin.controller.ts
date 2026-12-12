@@ -8,9 +8,11 @@ import {
   Post,
   Query,
   Res,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { AdminGuard } from '../auth/guards/admin.guard.js';
 import { AdminService } from './admin.service.js';
 import {
   AdminDashboardQueryDto,
@@ -90,6 +92,8 @@ import {
 } from './dto/admin-reviews-invites-fee.dto.js'
 
 @ApiTags('Admin Portal - Dashboard')
+@ApiBearerAuth('JWT-auth')
+@UseGuards(AdminGuard)
 @Controller('admin')
 export class AdminController {
   constructor(private readonly adminService: AdminService) {}

@@ -269,6 +269,26 @@ export class AuthService {
     return allowed.includes(normalized);
   }
 
+  /** Checks a token issued by exchangeAdminMagicLink below. Used by AdminGuard. */
+  async verifyAdminToken(authorization?: string) {
+    const token = authorization?.replace(/^Bearer\s+/i, '') || '';
+    let payload: any;
+    try {
+      payload = await this.jwtService.verifyAsync(token, {
+        secret: process.env.JWT_SECRET,
+        algorithms: ['HS256'],
+      });
+    } catch {
+      throw new UnauthorizedException();
+    }
+
+    // Re-checking the email means removing it from ADMIN_EMAILS revokes access at once, not in 7 days
+    if (payload.role !== 'Admin' || !this.isAuthorizedAdminEmail(payload.email || '')) {
+      throw new ForbiddenException('Admin access only');
+    }
+    return { id: payload.sub, email: payload.email, role: 'Admin' };
+  }
+
   async exchangeAdminMagicLink(dto: AdminMagicLinkExchangeDto) {
     const email = dto.email.trim().toLowerCase();
     const rawToken = dto.token_hash.trim();

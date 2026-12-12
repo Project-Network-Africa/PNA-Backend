@@ -7,6 +7,7 @@ import {
   Post,
   Put,
   Query,
+  UseGuards,
   UseInterceptors,
   ParseFilePipe,
   UploadedFile,
@@ -14,7 +15,8 @@ import {
   FileTypeValidator,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { AdminGuard } from '../auth/guards/admin.guard.js';
 import { ApplicationService } from './application.service.js';
 import type{ UploadedResumeFile } from './application.service.js';
 import Multer from 'multer';
@@ -157,6 +159,8 @@ export class ApplicationController {
 
   // ADMISSIONS TEAM REVIEW
   @Post('admin/review')
+  @ApiBearerAuth('JWT-auth')
+  @UseGuards(AdminGuard)
   @ApiOperation({ summary: 'Admissions Team: Accept/Reject application and send portal creation link' })
   async reviewAdmission(@Body() dto: AdmissionReviewDto) {
     return this.applicationService.reviewAdmission(dto);
