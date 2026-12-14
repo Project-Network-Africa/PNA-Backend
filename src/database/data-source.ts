@@ -14,16 +14,25 @@ const ca = rawCa ? rawCa.replace(/\\n/g, '\n') : undefined;
 const rejectUnauthorized =
   process.env.DB_SSL_STRICT === 'true' && Boolean(ca);
 
+// Strip sslmode from the connection URL so `pg` does not override `ssl` options
+const cleanUrl = url.replace(/([?&])sslmode=[^&]*(&|$)/i, (_, sep, trailing) =>
+  trailing ? sep : '',
+).replace(/[?&]$/, '');
+
+const sslConfig = ca
+  ? { ca, rejectUnauthorized }
+  : { rejectUnauthorized: false };
 // Entities and migrations are loaded by glob. Under ts (dev/tests) the files
 // end in .ts, in the compiled build they end in .js.
 const fileExt = import.meta.filename.endsWith('.ts') ? 'ts' : 'js';
 
 export const dataSource = new DataSource({
   type: 'postgres',
-  url,
-  ssl: ca
-    ? { ca, rejectUnauthorized }
-    : { rejectUnauthorized: false },
+  url: cleanUrl,
+  ssl: sslConfig,
+  extra: {
+    ssl: sslConfig,
+  },
   entities: [join(import.meta.dirname, `../modules/**/models/*.${fileExt}`)],
   migrations: [join(import.meta.dirname, `migrations/*.${fileExt}`)],
   namingStrategy: new SnakeNamingStrategy(),
