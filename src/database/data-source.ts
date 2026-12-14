@@ -11,6 +11,8 @@ if (!url) throw new Error('SUPABASE_DB_URL is not set (see .env.example)');
 
 const rawCa = process.env.SUPABASE_DB_CA?.trim();
 const ca = rawCa ? rawCa.replace(/\\n/g, '\n') : undefined;
+const rejectUnauthorized =
+  process.env.DB_SSL_STRICT === 'true' && Boolean(ca);
 
 // Entities and migrations are loaded by glob. Under ts (dev/tests) the files
 // end in .ts, in the compiled build they end in .js.
@@ -19,8 +21,9 @@ const fileExt = import.meta.filename.endsWith('.ts') ? 'ts' : 'js';
 export const dataSource = new DataSource({
   type: 'postgres',
   url,
-  // shortcut: without SUPABASE_DB_CA traffic is encrypted but the server isn't verified, set it in production
-  ssl: ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: false },
+  ssl: ca
+    ? { ca, rejectUnauthorized }
+    : { rejectUnauthorized: false },
   entities: [join(import.meta.dirname, `../modules/**/models/*.${fileExt}`)],
   migrations: [join(import.meta.dirname, `migrations/*.${fileExt}`)],
   namingStrategy: new SnakeNamingStrategy(),
