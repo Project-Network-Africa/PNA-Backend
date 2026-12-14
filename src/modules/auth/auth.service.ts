@@ -201,10 +201,12 @@ export class AuthService {
         );
       }
 
+      // The signup trigger creates every profile as Applicant
       const { data: syncedProfile } = await this.supabase
         .from('profiles')
-        .select('*')
+        .update({ role: 'Admin', updated_at: nowIso })
         .eq('id', createdAuth.user.id)
+        .select('*')
         .maybeSingle();
       profile = syncedProfile;
     } else if (profile.role !== 'Admin') {
@@ -265,6 +267,26 @@ export class AuthService {
       .filter(Boolean);
 
     return allowed.includes(normalized);
+  }
+
+  /** Checks a token issued by exchangeAdminMagicLink below. Used by AdminGuard. */
+  async verifyAdminToken(authorization?: string) {
+    const token = authorization?.replace(/^Bearer\s+/i, '') || '';
+    let payload: any;
+    try {
+      payload = await this.jwtService.verifyAsync(token, {
+        secret: process.env.JWT_SECRET,
+        algorithms: ['HS256'],
+      });
+    } catch {
+      throw new UnauthorizedException();
+    }
+
+    // Re-checking the email means removing it from ADMIN_EMAILS revokes access at once, not in 7 days
+    if (payload.role !== 'Admin' || !this.isAuthorizedAdminEmail(payload.email || '')) {
+      throw new ForbiddenException('Admin access only');
+    }
+    return { id: payload.sub, email: payload.email, role: 'Admin' };
   }
 
   async exchangeAdminMagicLink(dto: AdminMagicLinkExchangeDto) {
