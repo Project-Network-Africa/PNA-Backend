@@ -28,6 +28,7 @@ import { HelpAndSupportResponseDto, CreateSupportTicketDto } from './dto/support
 
 @ApiTags('Applicant Portal')
 @ApiBearerAuth('JWT-auth')
+@UseGuards(JwtAuthGuard)
 @Controller('applicant')
 export class ApplicantController {
   constructor(private readonly applicantService: ApplicantService) {}

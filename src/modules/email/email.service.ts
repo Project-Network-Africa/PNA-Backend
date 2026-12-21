@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +63,12 @@ export class EmailService {
     );
   }
 
-  async sendEmail(to: string, subject: string, html: string) {
+  async sendEmail(
+    to: string,
+    subject: string,
+    html: string,
+    idempotencyKey?: string,
+  ) {
     try {
       const data = await this.resend.emails.send({
         from: `PN Africa <${process.env.EMAIL_FROM || 'noreply@pnafrica.com'}>`,
@@ -76,12 +82,23 @@ export class EmailService {
             contentId: 'pn-africa-logo',
           },
         ],
-      });
+      }, idempotencyKey ? { idempotencyKey } : undefined);
       return { success: true, data };
     } catch (error: any) {
       console.error('Email delivery error:', error);
       return { success: false, error: error.message };
     }
+  }
+
+  private applicationSubmissionEmailKey(
+    referenceCode: string,
+    recipient: string,
+  ): string {
+    return createHash('sha256')
+      .update(
+        `application-submission:${referenceCode}:${recipient.trim().toLowerCase()}`,
+      )
+      .digest('hex');
   }
 
   private wrapEmailTemplate(content: string): string {
@@ -308,6 +325,10 @@ export class EmailService {
       payload.applicantEmail,
       `Application Confirmation (${payload.referenceCode}) - PN Africa`,
       applicantHtml,
+      this.applicationSubmissionEmailKey(
+        payload.referenceCode,
+        payload.applicantEmail,
+      ),
     );
 
     // 2. Full Application + CV Email to PN-Africa Review Emails
@@ -350,6 +371,7 @@ export class EmailService {
         reviewerEmail,
         `New Application for Review: ${applicantName} (${payload.referenceCode})`,
         adminHtml,
+        this.applicationSubmissionEmailKey(payload.referenceCode, reviewerEmail),
       );
     }
   }
