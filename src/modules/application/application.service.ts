@@ -9,7 +9,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import axios from 'axios';
-import { DataSource,Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { EmailService } from '../email/email.service.js';
 import {
   Application,
@@ -165,6 +165,185 @@ verifyNestugeSignature(rawBody: Buffer | string, signatureHeader?: string): bool
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
+private async verifyNestugePayment(
+  application: Application,
+  transactionReference: string,
+) {
+  const apiKey = process.env.NESTUGE_API_KEY;
+  const baseUrl = process.env.NESTUGE_BASE_URL || 'https://nestuge.com/api/v1';
+  if (!apiKey) {
+    throw new BadRequestException('NESTUGE_API_KEY is missing');
+  }
+
+  const response = await axios.post(
+    `${baseUrl.replace(/\/$/, '')}/payments/verify`,
+    { txref: transactionReference },
+    {
+      headers: {
+        'x-nestuge-api': apiKey,
+        'Content-Type': 'application/json',
+      },
+    },
+  );
+  const verified = response.data?.data || response.data || {};
+  const status = String(verified.status || '').toLowerCase();
+  const verifiedReference = verified.txref;
+  const amount = Number(verified.amount);
+  const currency = String(verified.currency || '').trim().toUpperCase();
+  const expectedAmount = Number(application.lockedFeeAmount);
+  const expectedCurrency = (process.env.PAYMENT_CURRENCY || 'NGN')
+    .trim()
+    .toUpperCase();
+
+  if (
+    !['success', 'successful', 'paid', 'completed'].includes(status) ||
+    verifiedReference !== transactionReference ||
+    !Number.isFinite(expectedAmount) ||
+    expectedAmount <= 0 ||
+    amount !== expectedAmount ||
+    currency !== expectedCurrency
+  ) {
+    throw new BadRequestException('Nestuge verification mismatch');
+  }
+
+  return { amount, currency, transactionReference };
+}
+
+private async finalizeNestugePayment(
+  applicationId: string,
+  orderId: string,
+  verified: {
+    amount: number;
+    currency: string;
+    transactionReference: string;
+  },
+  eventType: string,
+) {
+  const queryRunner = this.dataSource.createQueryRunner();
+  await queryRunner.connect();
+  await queryRunner.startTransaction();
+
+  let application: Application;
+  let referenceCode: string;
+  let paidAt = new Date();
+  let shouldSendEmails = false;
+
+  try {
+    const repository = queryRunner.manager.getRepository(Application);
+    const current = await repository.findOne({
+      where: { id: applicationId },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!current || current.paymentOrderId !== orderId) {
+      throw new BadRequestException('Nestuge order does not match application');
+    }
+
+    application = current;
+    referenceCode =
+      current.referenceCode ||
+      `#PNA-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
+    paidAt = current.paidAt || new Date();
+
+    if (current.paymentStatus !== 'Successful') {
+      const existingTransaction = await queryRunner.manager
+        .getRepository(PaymentTransaction)
+        .findOne({
+          where: {
+            provider: 'Nestuge',
+            providerTxRef: verified.transactionReference,
+          },
+        });
+
+      if (
+        existingTransaction &&
+        (existingTransaction.applicationId !== applicationId ||
+          existingTransaction.orderId !== orderId)
+      ) {
+        throw new ConflictException(
+          'Nestuge transaction reference is already linked to another order',
+        );
+      }
+
+      if (!existingTransaction) {
+        await queryRunner.manager.insert(PaymentTransaction, {
+          provider: 'Nestuge',
+          providerTxRef: verified.transactionReference,
+          orderId,
+          applicationId,
+          eventType,
+          status: 'Successful',
+          amount: verified.amount,
+          currency: verified.currency,
+        });
+      }
+
+      const updateResult = await repository
+        .createQueryBuilder()
+        .update(Application)
+        .set({
+          paymentMethod: PaymentMethodEnum.NESTUGE,
+          paymentStatus: 'Successful',
+          paymentTransactionRef: verified.transactionReference,
+          paidAt,
+          referenceCode,
+          applicationStatus: 'Submitted',
+          currentStage: 4,
+        })
+        .where('id = :applicationId', { applicationId })
+        .andWhere('payment_order_id = :orderId', { orderId })
+        .andWhere('payment_status != :successful', { successful: 'Successful' })
+        .execute();
+
+      shouldSendEmails = (updateResult.affected ?? 0) > 0;
+    } else {
+      referenceCode = current.referenceCode || referenceCode;
+      paidAt = current.paidAt || paidAt;
+    }
+
+    await queryRunner.commitTransaction();
+  } catch (error) {
+    await queryRunner.rollbackTransaction();
+    throw error;
+  } finally {
+    await queryRunner.release();
+  }
+
+  if (shouldSendEmails) {
+    await this.emailService.sendApplicationSubmissionEmails({
+      applicantEmail: application!.email,
+      firstName: application!.firstName,
+      lastName: application!.lastName,
+      phoneNumber: application!.phoneNumber,
+      country: application!.country,
+      track: application!.track || 'General Track',
+      cohortName: application!.cohortName || 'Active Cohort',
+      experienceLevel: application!.experienceLevel || 'N/A',
+      portfolioLink: application!.portfolioLink,
+      linkedinLink: application!.linkedinLink,
+      resumeUrl: application!.resumeUrl,
+      whyJoin: application!.whyJoin,
+      referenceCode: referenceCode!,
+      paymentMethod: PaymentMethodEnum.NESTUGE,
+      amount: verified.amount,
+      currency: verified.currency,
+      transactionReference: verified.transactionReference,
+    });
+  }
+
+  return {
+    alreadyProcessed: !shouldSendEmails,
+    applicationId,
+    orderId,
+    transactionReference: verified.transactionReference,
+    referenceCode: referenceCode!,
+    amount: verified.amount,
+    currency: verified.currency,
+    paidAt,
+    status: 'Successful',
+  };
+}
+
 async handleNestugeWebhook(
   rawBody: Buffer,
   signatureHeader?: string,
@@ -196,7 +375,11 @@ async handleNestugeWebhook(
   if (eventName === 'transaction.failed') {
     if (app.paymentStatus !== 'Successful') {
       await appRepo.update(
-        { id: app.id, paymentStatus: 'Pending' },
+        {
+          id: app.id,
+          paymentOrderId: orderId,
+          paymentStatus: 'Pending',
+        },
         { paymentStatus: 'Failed' },
       );
     }
@@ -207,130 +390,19 @@ async handleNestugeWebhook(
     return { received: true, ignored: true };
   }
 
-  // 1. Server-side verification (confirm exact response envelope against live API)
-  const baseUrl = process.env.NESTUGE_BASE_URL || 'https://nestuge.com/api/v1';
-  const apiKey = process.env.NESTUGE_API_KEY;
-  if (!apiKey) {
-    throw new BadRequestException('NESTUGE_API_KEY is missing');
-  }
-
-  const verifyRes = await axios.post(
-    `${baseUrl.replace(/\/$/, '')}/payments/verify`,
-    { txref: webhookTxRef },
-    {
-      headers: {
-        'x-nestuge-api': apiKey,
-        'Content-Type': 'application/json',
-      },
-    },
+  const verified = await this.verifyNestugePayment(app, webhookTxRef);
+  const result = await this.finalizeNestugePayment(
+    app.id,
+    orderId,
+    verified,
+    eventName,
   );
-
-  const verified = verifyRes.data?.data || verifyRes.data || {};
-  const verifiedStatus = String(verified.status || '').toLowerCase();
-  const verifiedTxRef = verified.txref || webhookTxRef;
-  const verifiedAmount = Number(verified.amount ?? data.amount);
-  const verifiedCurrency = verified.currency || data.currency;
-  const expectedCurrency = (process.env.PAYMENT_CURRENCY || 'NGN').trim();
-  const expectedAmount = Number(app.lockedFeeAmount);
-
-  if (
-    !['success', 'successful', 'paid', 'completed'].includes(verifiedStatus) ||
-    verifiedTxRef !== webhookTxRef ||
-    verifiedCurrency !== expectedCurrency ||
-    (Number.isFinite(expectedAmount) && expectedAmount > 0 && verifiedAmount !== expectedAmount)
-  ) {
-    throw new BadRequestException('Nestuge verification mismatch');
-  }
-
-  // 2. Conditional TypeORM transaction + replay table insert
-  const queryRunner = this.dataSource.createQueryRunner();
-  await queryRunner.connect();
-  await queryRunner.startTransaction();
-
-  let shouldSendEmails = false;
-  let finalReferenceCode = app.referenceCode;
-
-  try {
-    await queryRunner.manager
-      .createQueryBuilder()
-      .insert()
-      .into(PaymentTransaction)
-      .values({
-        provider: 'Nestuge',
-        providerTxRef: verifiedTxRef,
-        orderId,
-        applicationId: app.id,
-        eventType: eventName,
-        status: 'Successful',
-        amount: verifiedAmount,
-        currency: verifiedCurrency,
-      })
-      .orIgnore()
-      .execute();
-
-    finalReferenceCode =
-      app.referenceCode ||
-      `#PNA-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
-
-    const updateResult = await queryRunner.manager
-      .createQueryBuilder()
-      .update(Application)
-      .set({
-        paymentMethod: PaymentMethodEnum.NESTUGE,
-        paymentStatus: 'Successful',
-        paymentTransactionRef: verifiedTxRef,
-        paidAt: app.paidAt || new Date(),
-        referenceCode: finalReferenceCode,
-        applicationStatus: 'Submitted',
-        currentStage: 4,
-      })
-      .where('id = :id', { id: app.id })
-      .andWhere('payment_status != :paid', { paid: 'Successful' })
-      .execute();
-
-    shouldSendEmails = (updateResult.affected ?? 0) > 0;
-    await queryRunner.commitTransaction();
-  } catch (err) {
-    await queryRunner.rollbackTransaction();
-    throw err;
-  } finally {
-    await queryRunner.release();
-  }
-
-  // 3. Send submission emails only after commit, and only once
-  if (shouldSendEmails) {
-    await this.emailService.sendApplicationSubmissionEmails({
-      applicantEmail: app.email,
-      firstName: app.firstName,
-      lastName: app.lastName,
-      phoneNumber: app.phoneNumber,
-      country: app.country,
-      track: app.track || 'General Track',
-      cohortName: app.cohortName || 'Active Cohort',
-      experienceLevel: app.experienceLevel || 'N/A',
-      portfolioLink: app.portfolioLink,
-      linkedinLink: app.linkedinLink,
-      resumeUrl: app.resumeUrl,
-      whyJoin: app.whyJoin,
-      referenceCode: finalReferenceCode,
-      paymentMethod: PaymentMethodEnum.NESTUGE,
-      amount: verifiedAmount,
-      currency: verifiedCurrency,
-      transactionReference: verifiedTxRef,
-    });
-  }
 
   return {
     received: true,
-    alreadyProcessed: !shouldSendEmails,
-    applicationId: app.id,
-    orderId,
-    transactionReference: verifiedTxRef,
-    referenceCode: finalReferenceCode,
-    status: 'Successful',
+    ...result,
   };
 }
-
   // ==========================================
   // STAGE 1: PERSONAL INFORMATION
   // ==========================================
@@ -675,7 +747,13 @@ private formatApplicationResponse(app: Record<string, any>) {
     return {
       isOpen: windowInfo.isOpen,
       application: app,
-      feeAmount: windowInfo.currentPrice,
+      feeAmount:
+        ['Pending', 'Successful'].includes(app.payment_status) &&
+        app.locked_fee_amount != null
+          ? Number(app.locked_fee_amount)
+          : windowInfo.currentPrice,
+      currentPrice: windowInfo.currentPrice,
+      lockedFeeAmount: app.locked_fee_amount,
       currency: windowInfo.currency,
       isEarlyBird: windowInfo.isEarlyBird,
       earlyBirdDeadline: windowInfo.earlyBirdDeadline,
@@ -695,33 +773,48 @@ private formatApplicationResponse(app: Record<string, any>) {
   }
 
   async initializeStage4Payment(applicationId: string, dto: InitializePaymentDto) {
-    const windowInfo = this.assertApplicationIsOpen();
-
-    const { data: app, error } = await this.supabase
-      .from('applications')
-      .select('*')
-      .eq('id', applicationId)
-      .single();
-
-    if (error || !app) {
+    const pricingInfo = this.getApplicationWindowAndPricing();
+    const app = await this.applicationRepo.findOne({
+      where: { id: applicationId },
+    });
+    if (!app) {
       throw new NotFoundException('Application not found');
     }
 
-    if (app.payment_status === 'Successful') {
-      throw new BadRequestException('Application payment has already been completed');
+    if (app.paymentStatus === 'Successful') {
+      return {
+        provider: 'Nestuge',
+        alreadyPaid: true,
+        authorizationUrl: null,
+        orderId: app.paymentOrderId,
+        reference: app.paymentOrderId,
+        applicationId: app.id,
+        amount: Number(app.lockedFeeAmount ?? pricingInfo.currentPrice),
+        currency: pricingInfo.currency,
+        status: app.paymentStatus,
+      };
+    }
+
+    const windowInfo = this.assertApplicationIsOpen();
+    if (dto.paymentMethod !== PaymentMethodEnum.NESTUGE) {
+      throw new BadRequestException('Unsupported payment method');
     }
 
     // Re-check per-cohort uniqueness before payment initialization
-    if (app.email && app.cohort_id) {
-      const { data: duplicatePaid } = await this.supabase
-        .from('applications')
-        .select('id')
-        .ilike('email', app.email.trim())
-        .eq('cohort_id', app.cohort_id)
-        .eq('payment_status', 'Successful')
-        .neq('id', applicationId)
-        .maybeSingle();
-
+    if (app.email && app.cohortId) {
+      const duplicatePaid = await this.applicationRepo
+        .createQueryBuilder('application')
+        .where('LOWER(application.email) = LOWER(:email)', {
+          email: app.email.trim(),
+        })
+        .andWhere('application.cohort_id = :cohortId', {
+          cohortId: app.cohortId,
+        })
+        .andWhere('application.payment_status = :successful', {
+          successful: 'Successful',
+        })
+        .andWhere('application.id != :applicationId', { applicationId })
+        .getOne();
       if (duplicatePaid) {
         throw new ConflictException(
           'This email already has a completed application for this cohort.',
@@ -729,337 +822,187 @@ private formatApplicationResponse(app: Record<string, any>) {
       }
     }
 
-    const feeAmount = windowInfo.currentPrice;
+    const feeAmount =
+      app.paymentStatus === 'Pending' && app.lockedFeeAmount != null
+        ? Number(app.lockedFeeAmount)
+        : windowInfo.currentPrice;
     const frontendUrl = process.env.FRONTEND_URL || 'https://pnafrica.com';
     const callbackUrl =
       dto.callbackUrl || `${frontendUrl}/apply/payment-callback?applicationId=${applicationId}`;
-    const txRef = `PNA_${dto.paymentMethod.toUpperCase()}_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const productId = process.env.NESTUGE_PRODUCT_ID;
+    const planId = process.env.NESTUGE_PLAN_ID;
+    const apiKey = process.env.NESTUGE_API_KEY;
+    const baseUrl = process.env.NESTUGE_BASE_URL || 'https://nestuge.com/api/v1';
 
-    await this.supabase
-      .from('applications')
-      .update({
-        payment_method: dto.paymentMethod,
-        payment_transaction_ref: txRef,
-        current_stage: 4,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', applicationId);
-/*
-    if (dto.paymentMethod === PaymentMethodEnum.PAYSTACK) {
-      try {
-        const paystackRes = await axios.post(
-          'https://api.paystack.co/transaction/initialize',
-          {
-            email: app.email,
-            amount: Math.round(feeAmount * 100),
-            reference: txRef,
-            callback_url: callbackUrl,
-            metadata: {
-              applicationId: app.id,
-              applicantName: `${app.first_name} ${app.last_name}`,
-              track: app.track,
-              cohort: app.cohort_name,
-            },
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-              'Content-Type': 'application/json',
-            },
-          },
-        );
-
-        return {
-          provider: 'Paystack',
-          authorizationUrl: paystackRes.data.data.authorization_url,
-          accessCode: paystackRes.data.data.access_code,
-          reference: paystackRes.data.data.reference,
-          publicKey: process.env.PAYSTACK_PUBLIC_KEY,
-          amount: feeAmount,
-          currency: windowInfo.currency,
-        };
-      } catch (err: any) {
-        throw new BadRequestException(
-          `Paystack initialization failed: ${err.response?.data?.message || err.message}`,
-        );
-      }
+    if (!productId || !planId || !apiKey) {
+      throw new BadRequestException('Nestuge payment configuration is incomplete');
     }
-*/
-    if (dto.paymentMethod === PaymentMethodEnum.NESTUGE) {
-      // Idempotency: if already paid, do not mint a new reference or force re-checkout
-      if (app.payment_status === 'Successful' && app.payment_transaction_ref) {
+
+    const orderId =
+      app.paymentStatus === 'Pending' && app.paymentOrderId
+        ? app.paymentOrderId
+        : app.paymentStatus === 'Pending'
+          ? `PNA_ORD_${app.id.replace(/-/g, '')}`
+          : `PNA_ORD_${app.id.slice(0, 8)}_${Date.now()}`;
+
+    const updateResult = await this.applicationRepo.update(
+      { id: app.id, paymentStatus: app.paymentStatus },
+      {
+        paymentMethod: PaymentMethodEnum.NESTUGE,
+        paymentStatus: 'Pending',
+        paymentOrderId: orderId,
+        paymentProductId: productId,
+        paymentPlanId: planId,
+        lockedFeeAmount: feeAmount,
+        currentStage: 4,
+      },
+    );
+    if (!updateResult.affected) {
+      const latestApp = await this.applicationRepo.findOne({
+        where: { id: app.id },
+      });
+      if (latestApp?.paymentStatus === 'Successful') {
         return {
           provider: 'Nestuge',
           alreadyPaid: true,
           authorizationUrl: null,
-          reference: app.payment_transaction_ref,
-          amount: feeAmount,
+          orderId: latestApp.paymentOrderId,
+          reference: latestApp.paymentOrderId,
+          applicationId: latestApp.id,
+          amount: Number(latestApp.lockedFeeAmount ?? feeAmount),
           currency: windowInfo.currency,
-          status: app.payment_status,
+          status: latestApp.paymentStatus,
         };
       }
+      throw new ConflictException('Application payment state changed; retry checkout');
+    }
 
-      // Idempotency: reuse an existing pending reference so retries don't orphan transactions
-      const nestugeRef = app.payment_transaction_ref || app.reference_code || txRef;
-      const redirectUrl = process.env.NESTUGE_REDIRECT_URL || callbackUrl;
-      const cancelUrl = process.env.NESTUGE_CANCEL_URL || callbackUrl;
-      const webhookUrl = process.env.NESTUGE_WEBHOOK_URL || '';
+    try {
+      const response = await axios.post(
+        `${baseUrl.replace(/\/$/, '')}/payment-links`,
+        {
+          items: [{ id: productId, plan: planId, type: 'product' }],
+          form: {
+            formData: {
+              fullName: `${app.firstName} ${app.lastName}`.trim(),
+              email: app.email.trim().toLowerCase(),
+              phone: app.phoneNumber || '',
+            },
+          },
+          currency: windowInfo.currency,
+          redirectUrl: process.env.NESTUGE_REDIRECT_URL || callbackUrl,
+          metadata: {
+            orderId,
+            applicationId: app.id,
+            applicantEmail: app.email.trim().toLowerCase(),
+            track: app.track,
+            cohortId: app.cohortId,
+            cohortName: app.cohortName,
+          },
+        },
+        {
+          headers: {
+            'x-nestuge-api': apiKey,
+            'Content-Type': 'application/json',
+          },
+        },
+      );
 
-      // Persist payment intent before redirecting so webhooks/retries match reliably
-      await this.persistPaymentIntent(app.id, {
-        payment_method: PaymentMethodEnum.NESTUGE,
-        payment_status: 'Pending',
-        payment_transaction_ref: nestugeRef,
-        reference_code: app.reference_code || nestugeRef,
-      });
-
-      const baseNestugeUrl =
-        process.env.NESTUGE_CHECKOUT_URL || 'https://nestuge.com/pay/pnafrica';
-      const checkoutUrl = new URL(baseNestugeUrl);
-      checkoutUrl.searchParams.set('reference', nestugeRef);
-      checkoutUrl.searchParams.set('applicationId', app.id);
-      checkoutUrl.searchParams.set('email', app.email);
-      checkoutUrl.searchParams.set('name', `${app.first_name} ${app.last_name}`.trim());
-      checkoutUrl.searchParams.set('amount', String(feeAmount));
-      checkoutUrl.searchParams.set('currency', windowInfo.currency);
-      if (app.track) checkoutUrl.searchParams.set('track', app.track);
-      if (app.cohort_name) checkoutUrl.searchParams.set('cohort', app.cohort_name);
-      if (redirectUrl) checkoutUrl.searchParams.set('redirect_url', redirectUrl);
-      if (cancelUrl) checkoutUrl.searchParams.set('cancel_url', cancelUrl);
-      if (webhookUrl) checkoutUrl.searchParams.set('webhook_url', webhookUrl);
+      const checkoutUrl = response.data?.data?.link;
+      if (!checkoutUrl) {
+        throw new Error('Nestuge did not return a checkout link');
+      }
 
       return {
         provider: 'Nestuge',
-        authorizationUrl: checkoutUrl.toString(),
-        reference: nestugeRef,
+        authorizationUrl: checkoutUrl,
+        reference: orderId,
+        orderId,
+        applicationId: app.id,
         amount: feeAmount,
         currency: windowInfo.currency,
-        redirectUrl,
-        cancelUrl,
         status: 'Pending',
       };
+    } catch (error) {
+      const message = axios.isAxiosError(error)
+        ? error.response?.data?.message || error.message
+        : error instanceof Error
+          ? error.message
+          : 'Unknown error';
+      throw new BadRequestException(
+        `Nestuge checkout initialization failed: ${message}`,
+      );
     }
-
-    throw new BadRequestException('Unsupported payment method');
   }
 
   async verifyAndSubmitApplication(applicationId: string, dto: VerifyPaymentDto) {
-    const windowInfo = this.assertApplicationIsOpen();
-
-    const { data: app, error: fetchError } = await this.supabase
-      .from('applications')
-      .select('*')
-      .eq('id', applicationId)
-      .single();
-
-    if (fetchError || !app) {
+    const app = await this.applicationRepo.findOne({
+      where: { id: applicationId },
+    });
+    if (!app) {
       throw new NotFoundException('Application not found');
     }
 
-    if (app.payment_status === 'Successful' && app.reference_code) {
-      const paidAmount = windowInfo.currentPrice;
-      const paidAt = app.paid_at || app.updated_at || new Date().toISOString();
+    const windowInfo = this.getApplicationWindowAndPricing();
+    if (app.paymentStatus === 'Successful' && app.referenceCode) {
+      const paidAmount = Number(
+        app.lockedFeeAmount ?? windowInfo.currentPrice,
+      );
+      const paidAt = app.paidAt || app.updatedAt || new Date();
       return {
         message: 'Application Submitted Successfully!',
         popupDetails: {
           statusMessage: 'Application Submitted!',
-          cohortAppliedFor: app.cohort_name,
+          cohortAppliedFor: app.cohortName,
           track: app.track,
-          referenceCode: app.reference_code,
+          referenceCode: app.referenceCode,
         },
         payment: {
           amount: paidAmount,
           currency: windowInfo.currency,
-          paymentMethod: app.payment_method || dto.paymentMethod,
+          paymentMethod: app.paymentMethod || dto.paymentMethod,
           status: 'Successful',
-          transactionReference: app.payment_transaction_ref || dto.transactionReference,
+          transactionReference:
+            app.paymentTransactionRef || dto.transactionReference,
           paidAt,
         },
       };
     }
-/*
-    if (dto.paymentMethod === PaymentMethodEnum.PAYSTACK) {
-      try {
-        const verifyRes = await axios.get(
-          `https://api.paystack.co/transaction/verify/${encodeURIComponent(dto.transactionReference)}`,
-          {
-            headers: {
-              Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-            },
-          },
-        );
-
-        if (verifyRes.data?.data?.status !== 'success') {
-          throw new BadRequestException('Paystack payment has not been completed');
-        }
-      } catch (err: any) {
-        throw new BadRequestException(
-          `Paystack verification failed: ${err.response?.data?.message || err.message}`,
-        );
-      }
+    if (dto.paymentMethod !== PaymentMethodEnum.NESTUGE) {
+      throw new BadRequestException('Unsupported payment method');
     }
-*/
-    if (dto.paymentMethod === PaymentMethodEnum.NESTUGE) {
-  const productId = process.env.NESTUGE_PRODUCT_ID;
-  const planId = process.env.NESTUGE_PLAN_ID;
-  const apiKey = process.env.NESTUGE_API_KEY;
-  const baseUrl = process.env.NESTUGE_BASE_URL;
-  const feeAmount = Number(app.locked_fee_amount ?? windowInfo.currentPrice);
-
-  if (!productId || !planId || !apiKey || !baseUrl) {
-    throw new BadRequestException('Nestuge payment configuration is incomplete');
-  }
-
-  // Idempotency: if already paid, do not create a new checkout link
-  if (app.payment_status === 'Successful' && app.payment_order_id) {
-    return {
-      provider: 'Nestuge',
-      alreadyPaid: true,
-      authorizationUrl: null,
-      orderId: app.payment_order_id,
-      reference: app.payment_order_id,
-      applicationId: app.id,
-      amount: Number(app.locked_fee_amount ?? feeAmount),
-      currency: windowInfo.currency,
-      status: app.payment_status,
-    };
-  }
-
-  // Reuse existing Pending order ID so double-clicks don't orphan orders
-  const orderId =
-    app.payment_status === 'Pending' && app.payment_order_id
-      ? app.payment_order_id
-      : `PNA_ORD_${app.id.slice(0, 8)}_${Date.now()}`;
-
-  const lockedAmount =
-    app.payment_status === 'Pending' && app.locked_fee_amount != null
-      ? Number(app.locked_fee_amount)
-      : feeAmount;
-
-  await this.dataSource.getRepository(Application).update(
-    { id: app.id },
-    {
-      paymentMethod: PaymentMethodEnum.NESTUGE,
-      paymentStatus: 'Pending',
-      paymentOrderId: orderId,
-      paymentProductId: productId,
-      paymentPlanId: planId,
-      lockedFeeAmount: lockedAmount,
-      currentStage: 4,
-    },
-  );
-
-  try {
-    const response = await axios.post(
-      `${baseUrl.replace(/\/$/, '')}/payment-links`,
-      {
-        items: [{ id: productId, plan: planId, type: 'product' }],
-        form: {
-          formData: {
-            fullName: `${app.first_name} ${app.last_name}`.trim(),
-            email: app.email.trim().toLowerCase(),
-            phone: app.phone_number || '',
-          },
-        },
-        currency: windowInfo.currency,
-        redirectUrl: process.env.NESTUGE_REDIRECT_URL,
-        metadata: {
-          orderId,
-          applicationId: app.id,
-          applicantEmail: app.email.trim().toLowerCase(),
-          track: app.track,
-          cohortId: app.cohort_id,
-          cohortName: app.cohort_name,
-        },
-      },
-      {
-        headers: {
-          'x-nestuge-api': apiKey,
-          'Content-Type': 'application/json',
-        },
-      },
-    );
-
-    const checkoutUrl = response.data?.data?.link;
-    if (!checkoutUrl) {
-      throw new Error('Nestuge did not return a checkout link');
+    if (!dto.transactionReference?.trim()) {
+      throw new BadRequestException('Nestuge transaction reference is required');
+    }
+    if (!app.paymentOrderId || app.paymentMethod !== PaymentMethodEnum.NESTUGE) {
+      throw new BadRequestException('No pending Nestuge order found');
     }
 
-    return {
-      provider: 'Nestuge',
-      authorizationUrl: checkoutUrl,
-      reference: orderId,
-      orderId,
-      applicationId: app.id,
-      amount: lockedAmount,
-      currency: windowInfo.currency,
-      status: 'Pending',
-    };
-  } catch (err: any) {
-    throw new BadRequestException(
-      `Nestuge checkout initialization failed: ${
-        err.response?.data?.message || err.message
-      }`,
+    const verified = await this.verifyNestugePayment(
+      app,
+      dto.transactionReference.trim(),
     );
-  }
-}
-
-    const amountPaid = windowInfo.currentPrice;
-    const paidAt = new Date().toISOString();
-    const randomNum = Math.floor(10000 + Math.random() * 90000);
-    const referenceCode = `#PNA-${new Date().getFullYear()}-${randomNum}`;
-
-    const { error } = await this.supabase
-      .from('applications')
-      .update({
-        payment_method: dto.paymentMethod,
-        payment_status: 'Successful',
-        payment_transaction_ref: dto.transactionReference,
-        paid_at: paidAt,
-        reference_code: referenceCode,
-        application_status: 'Submitted',
-        current_stage: 4,
-        updated_at: paidAt,
-      })
-      .eq('id', applicationId);
-
-    if (error) throw new BadRequestException(error.message);
-
-    await this.emailService.sendApplicationSubmissionEmails({
-      applicantEmail: app.email,
-      firstName: app.first_name,
-      lastName: app.last_name,
-      phoneNumber: app.phone_number,
-      country: app.country,
-      track: app.track || 'General Track',
-      cohortName: app.cohort_name || 'Active Cohort',
-      experienceLevel: app.experience_level || 'N/A',
-      portfolioLink: app.portfolio_link,
-      linkedinLink: app.linkedin_link,
-      resumeUrl: app.resume_url,
-      whyJoin: app.why_join,
-      referenceCode,
-      paymentMethod: dto.paymentMethod,
-      amount: amountPaid,
-      currency: windowInfo.currency,
-      transactionReference: dto.transactionReference,
-    });
-
+    const result = await this.finalizeNestugePayment(
+      app.id,
+      app.paymentOrderId,
+      verified,
+      'transaction.succeeded',
+    );
     return {
       message: 'Application Submitted Successfully!',
       popupDetails: {
         statusMessage: 'Application Submitted!',
-        cohortAppliedFor: app.cohort_name,
+        cohortAppliedFor: app.cohortName,
         track: app.track,
-        referenceCode,
+        referenceCode: result.referenceCode,
       },
       payment: {
-        amount: amountPaid,
-        currency: windowInfo.currency,
-        paymentMethod: dto.paymentMethod,
+        amount: result.amount,
+        currency: result.currency,
+        paymentMethod: PaymentMethodEnum.NESTUGE,
         status: 'Successful',
-        transactionReference: dto.transactionReference,
-        paidAt,
+        transactionReference: result.transactionReference,
+        paidAt: result.paidAt,
       },
     };
   }
