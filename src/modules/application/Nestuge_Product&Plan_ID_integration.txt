@@ -1,0 +1,637 @@
+## **1. Nestuge does support the integration you want**
+
+I checked Nestuge's developer documentation.
+
+API endpoint confirmed
+
+Nestuge provides:
+
+| Purpose                  | Endpoint              |
+| ------------------------ | --------------------- |
+| List your products       | `GET /products`       |
+| Retrieve product details | `GET /products/:id`   |
+| Generate checkout link   | `POST /payment-links` |
+| Register webhooks        | `POST /webhooks`      |
+
+The API uses:
+
+```
+x-nestuge-api: YOUR_NESTUGE_API_KEY
+```
+
+And your existing base URL is correct:
+
+```
+NESTUGE_BASE_URL=https://nestuge.com/api/v1
+```
+
+The checkout endpoint accepts a product ID and plan ID:
+
+```
+{
+  "items": [
+    {
+      "id": "prod_YOUR_PRODUCT_ID",
+      "plan": "plan_YOUR_PRICE_ID",
+      "type": "product"
+    }
+  ]
+}
+```
+
+The API requires the `checkout:write` permission for generating checkout links. Product retrieval requires the appropriate product-read permission.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge+2
+
+
+
+Documentation: [Nestuge official developer API reference](https://developers.nestuge.com/?utm_source=chatgpt.com).
+
+## **2. How to retrieve your Product ID and Plan ID**
+
+You don't need to guess either ID or manually construct them.
+
+Use your API key to retrieve your products.
+
+Run this from your terminal:
+
+```
+curl -X GET "https://nestuge.com/api/v1/products" \
+  -H "x-nestuge-api: YOUR_NESTUGE_API_KEY" \
+  -H "Content-Type: application/json"
+```
+
+The response contains your products and their associated information.
+
+Find the product corresponding to your PNAfrica application fee.
+
+Then retrieve its details using:
+
+```
+curl -X GET "https://nestuge.com/api/v1/products/PRODUCT_ID" \
+  -H "x-nestuge-api: YOUR_NESTUGE_API_KEY" \
+  -H "Content-Type: application/json"
+```
+
+Use the actual plan identifier returned by Nestuge.
+
+**Important:** I cannot see your private Nestuge dashboard or access your authenticated product records, so I cannot honestly provide your actual Product ID and Plan ID yet.
+
+## **3. The actual checkout integration for your NestJS service**
+
+This is where your current implementation needs to change.
+
+Currently, your `initializeStage4Payment()` method constructs a URL by adding query parameters to `NESTUGE_CHECKOUT_URL`.
+
+For example:
+
+```
+checkoutUrl.searchParams.set('applicationId', app.id);
+checkoutUrl.searchParams.set('email', app.email);
+checkoutUrl.searchParams.set('amount', String(feeAmount));
+```
+
+That is not the documented API integration for creating a payment link.
+
+Instead, you should make a server-to-server POST request to Nestuge.
+
+The documented request also requires `form.formData.fullName` and `form.formData.email`. It supports `metadata`, which is where we can attach your application ID and internal order reference.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge+1
+
+
+
+### **Environment variables**
+
+Replace the static checkout URL configuration with:
+
+```
+NESTUGE_API_KEY=nk_live_your_key
+NESTUGE_BASE_URL=https://nestuge.com/api/v1
+
+NESTUGE_PRODUCT_ID=your_product_id
+NESTUGE_PLAN_ID=your_plan_id
+
+NESTUGE_WEBHOOK_SECRET=whsec_your_secret
+
+NESTUGE_WEBHOOK_URL=https://pna-backend.onrender.com/applications/webhooks/nestuge
+NESTUGE_REDIRECT_URL=https://www.pnafrica.com/payment/success
+NESTUGE_CANCEL_URL=https://www.pnafrica.com/payment/failed
+```
+
+Keep your API key and webhook secret exclusively on the backend.
+
+### **Replace the Nestuge initialization block**
+
+Inside `application.service.ts`, replace the current Nestuge checkout URL construction with this approach:
+
+```
+if (dto.paymentMethod === PaymentMethodEnum.NESTUGE) {
+  const productId = process.env.NESTUGE_PRODUCT_ID;
+  const planId = process.env.NESTUGE_PLAN_ID;
+  const apiKey = process.env.NESTUGE_API_KEY;
+  const baseUrl = process.env.NESTUGE_BASE_URL;
+
+  if (!productId || !planId || !apiKey || !baseUrl) {
+    throw new BadRequestException(
+      'Nestuge payment configuration is incomplete',
+    );
+  }
+
+  const orderId = nestugeRef;
+
+  // Save the order reference before checkout.
+  await this.supabase
+    .from('applications')
+    .update({
+      payment_method: PaymentMethodEnum.NESTUGE,
+      payment_status: 'Pending',
+      payment_transaction_ref: orderId,
+      locked_fee_amount: feeAmount,
+      current_stage: 4,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', applicationId);
+
+  try {
+    const response = await axios.post(
+      `${baseUrl.replace(/\/$/, '')}/payment-links`,
+      {
+        items: [
+          {
+            id: productId,
+            plan: planId,
+            type: 'product',
+          },
+        ],
+
+        form: {
+          formData: {
+            fullName:
+              `${app.first_name} ${app.last_name}`.trim(),
+            email: app.email.trim().toLowerCase(),
+            phone: app.phone_number || '',
+          },
+        },
+
+        currency: windowInfo.currency,
+
+        redirectUrl:
+          process.env.NESTUGE_REDIRECT_URL || callbackUrl,
+
+        metadata: {
+          orderId,
+          applicationId: app.id,
+          applicantEmail: app.email,
+          track: app.track,
+          cohortId: app.cohort_id,
+          cohortName: app.cohort_name,
+        },
+      },
+      {
+        headers: {
+          'x-nestuge-api': apiKey,
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+
+    const checkoutUrl = response.data?.data?.link;
+
+    if (!checkoutUrl) {
+      throw new Error('Nestuge did not return a checkout link');
+    }
+
+    return {
+      provider: 'Nestuge',
+      authorizationUrl: checkoutUrl,
+      reference: orderId,
+      orderId,
+      applicationId: app.id,
+      amount: feeAmount,
+      currency: windowInfo.currency,
+      status: 'Pending',
+    };
+  } catch (err: any) {
+    throw new BadRequestException(
+      `Nestuge checkout initialization failed: ${
+        err.response?.data?.message || err.message
+      }`,
+    );
+  }
+}
+```
+
+This is based on Nestuge's documented payment-link request structure.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge
+
+
+
+**One important distinction:** the order ID above is your internal reference. Nestuge generates its own transaction reference after payment. You should store both separately rather than assuming they are identical.
+
+Also, your current service uses both Supabase and TypeORM for payment persistence. I would standardize these payment updates on Supabase in this implementation, since that is where your application records are being fetched and updated.
+
+## **4. Fix the webhook to identify applicants by order ID**
+
+Your current webhook has this matching logic:
+
+```
+const app = reference
+  ? await this.findApplicationByTransactionRef(reference)
+  : email
+    ? await this.applicationRepo.findOne({ where: { email } })
+    : null;
+```
+
+This is one of the main things I would change.
+
+Do not use email as a fallback for identifying which application should receive payment credit.
+
+Instead, use the `metadata.applicationId` or `metadata.orderId` supplied during checkout.
+
+Nestuge documents successful payment events as `transaction.succeeded`, and its payload includes `txref`, `amount`, `currency`, customer information and metadata.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge+1
+
+
+
+The matching logic should look like this:
+
+```
+async handleNestugeWebhook(
+  rawBody: Buffer,
+  signatureHeader?: string,
+  body?: any,
+) {
+  if (!this.verifyNestugeSignature(rawBody, signatureHeader)) {
+    throw new UnauthorizedException(
+      'Invalid Nestuge webhook signature',
+    );
+  }
+
+  const eventName = String(body?.type || '').toLowerCase();
+  const data = body?.data || {};
+
+  const orderId = data.metadata?.orderId;
+  const applicationId = data.metadata?.applicationId;
+  const transactionReference = data.txref;
+
+  if (
+    !orderId ||
+    !applicationId ||
+    !transactionReference
+  ) {
+    throw new BadRequestException(
+      'Missing Nestuge payment identification details',
+    );
+  }
+
+  const { data: app, error } = await this.supabase
+    .from('applications')
+    .select('*')
+    .eq('id', applicationId)
+    .eq('payment_transaction_ref', orderId)
+    .maybeSingle();
+
+  if (error || !app) {
+    return {
+      received: true,
+      matched: false,
+    };
+  }
+
+  if (eventName === 'transaction.failed') {
+    await this.supabase
+      .from('applications')
+      .update({
+        payment_status: 'Failed',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', app.id);
+
+    return {
+      received: true,
+      status: 'Failed',
+      applicationId: app.id,
+    };
+  }
+
+  if (eventName !== 'transaction.succeeded') {
+    return {
+      received: true,
+      ignored: true,
+    };
+  }
+
+  // Never accept a successful status without checking
+  // amount, currency and the transaction itself.
+  if (
+    Number(data.amount) !== Number(app.locked_fee_amount) ||
+    data.currency !== process.env.PAYMENT_CURRENCY
+  ) {
+    throw new BadRequestException(
+      'Nestuge payment amount or currency mismatch',
+    );
+  }
+
+  if (app.payment_status === 'Successful') {
+    return {
+      received: true,
+      alreadyProcessed: true,
+      applicationId: app.id,
+    };
+  }
+
+  await this.supabase
+    .from('applications')
+    .update({
+      payment_method: 'Nestuge',
+      payment_status: 'Successful',
+      payment_transaction_ref: orderId,
+      paid_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', app.id)
+    .eq('payment_status', 'Pending');
+
+  return {
+    received: true,
+    applicationId: app.id,
+    orderId,
+    transactionReference,
+    status: 'Successful',
+  };
+}
+```
+
+This is the core matching pattern, not yet a complete production-ready replacement. In particular, I would add Nestuge transaction verification using `POST /payments/verify` and check that its returned transaction reference, status, amount and currency match before marking an application successful. The endpoint is documented as safe to call repeatedly.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge
+
+
+
+Also, retain Nestuge's actual transaction reference in a separate database column. Your current `payment_transaction_ref` is being used for the internal order reference, so overwriting it would make subsequent webhook matching unreliable.
+
+## **5. Important corrections to your existing implementation**
+
+There are five things I would address before deploying this.
+
+**A. Store the actual amount paid for each application.**
+
+Your service currently calculates the amount dynamically using:
+
+```
+const feeAmount = windowInfo.currentPrice;
+```
+
+But your application model already has:
+
+```
+lockedFeeAmount: number | null;
+```
+
+Use this to preserve the amount when checkout starts. Otherwise, someone who starts checkout at an early-bird price might be verified against a different price later.
+
+**B. Keep two references.**
+
+I recommend adding these fields to your application database:
+
+| Field                     | Purpose                                |
+| ------------------------- | -------------------------------------- |
+| `payment_order_id`        | Your internal order ID                 |
+| `payment_transaction_ref` | Nestuge's actual transaction reference |
+| `payment_product_id`      | Nestuge product ID                     |
+| `payment_plan_id`         | Nestuge plan ID                        |
+| `locked_fee_amount`       | Amount expected at checkout            |
+
+You can keep your existing `payment_transaction_ref` for compatibility, but make sure you distinguish the internal order reference from Nestuge's transaction reference.
+
+**C. Configure raw webhook body parsing.**
+
+Your current controller has:
+
+```
+const rawBody =
+  req.rawBody ??
+  Buffer.from(JSON.stringify(body ?? {}), 'utf8');
+```
+
+That fallback is unsafe for signature verification because Nestuge signs the original request body, not reconstructed JSON.
+
+Configure raw-body capture in your NestJS bootstrap:
+
+```
+const app = await NestFactory.create(AppModule, {
+  rawBody: true,
+});
+```
+
+Then use the original `req.rawBody` and reject the request if it is unavailable.
+
+Your existing HMAC-SHA256 verification approach is correct.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge
+
+
+
+**D. Verify payment server-side.**
+
+Do not mark someone as paid just because the webhook says successful.
+
+Use:
+
+```
+POST https://nestuge.com/api/v1/payments/verify
+```
+
+With:
+
+```
+{
+  "txref": "NESTUGE_TRANSACTION_REFERENCE"
+}
+```
+
+Verify the returned transaction status, amount, currency and transaction reference before updating your database.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://developers.nestuge.com\&sz=32)
+
+Nestuge
+
+
+
+**E. Make payment processing idempotent.**
+
+Nestuge may retry webhook deliveries. Your backend should ensure that the same transaction cannot submit an application twice or trigger multiple account-creation permissions.
+
+Use a database transaction or conditional update, and ideally maintain a separate payment transactions table with a unique constraint on the provider transaction reference.
+
+## **6. The final workflow I recommend**
+
+1. **Applicant completes application**
+
+   Personal information, track, cohort and experience details are saved.
+2. **Applicant selects Nestuge**
+
+   Your backend retrieves the saved application and calculates the applicable fee.
+3. **Backend creates an order**
+
+   Generates a unique order ID and saves the expected amount.
+4. **Backend creates Nestuge checkout**
+
+   Sends Product ID, Plan ID, applicant email and order metadata.
+5. **Applicant pays**
+
+   Nestuge processes the transaction.
+6. **Nestuge sends webhook**
+
+   Your backend validates the signature and identifies the application through its metadata.
+7. **Backend verifies and records payment**
+
+   Checks the transaction, amount and currency, then marks the application successful.
+8. **Account creation becomes available**
+
+   Only the email associated with the original application can register, after the payment and admission conditions are satisfied.
+
+## **7. What I need from you to complete the integration**
+
+There is one thing we still need before I can give you the final, exact implementation: your actual Nestuge product and plan IDs.
+
+Let's retrieve those first.
+
+Run these two commands using your existing API key:
+
+**Command 1 – List products**
+
+```
+curl "https://nestuge.com/api/v1/products" \
+-H "x-nestuge-api: YOUR_API_KEY"
+```
+
+**Command 2 – Retrieve the relevant product**
+
+```
+curl "https://nestuge.com/api/v1/products/YOUR_PRODUCT_ID" \
+-H "x-nestuge-api: YOUR_API_KEY"
+```
+
+You should see the product's `id` and its `tiers`, including the tier IDs and prices.
+
+**What to send me**
+
+- The product listing response.
+- The relevant product details response, especially its `tiers`.
+
+You can paste the JSON responses here. Remove customer information and any secrets first. Never share your API key or webhook secret.
+
+Once you provide those responses, I can help you produce the complete updated `application.service.ts`, the necessary application model/database changes, and any controller changes.
+
+The goal is to retain your existing Paystack/Nestuge architecture and application stages while replacing the static Nestuge checkout implementation with a proper dynamic, order-tracked integration.
+
+(if (dto.paymentMethod === PaymentMethodEnum.NESTUGE) {
+  const productId = process.env.NESTUGE_PRODUCT_ID;
+  const planId = process.env.NESTUGE_PLAN_ID;
+  const apiKey = process.env.NESTUGE_API_KEY;
+  const baseUrl = process.env.NESTUGE_BASE_URL;
+
+  if (!productId || !planId || !apiKey || !baseUrl) {
+    throw new BadRequestException(
+      'Nestuge payment configuration is incomplete',
+    );
+  }
+
+  const orderId = nestugeRef;
+
+  // Save the order reference before checkout.
+  await this.supabase
+    .from('applications')
+    .update({
+      payment_method: PaymentMethodEnum.NESTUGE,
+      payment_status: 'Pending',
+      payment_transaction_ref: orderId,
+      locked_fee_amount: feeAmount,
+      current_stage: 4,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', applicationId);
+
+  try {
+    const response = await axios.post(
+      `${baseUrl.replace(/\/$/, '')}/payment-links`,
+      {
+        items: [
+          {
+            id: productId,
+            plan: planId,
+            type: 'product',
+          },
+        ],
+
+        form: {
+          formData: {
+            fullName:
+              `${app.first_name} ${app.last_name}`.trim(),
+            email: app.email.trim().toLowerCase(),
+            phone: app.phone_number || '',
+          },
+        },
+
+        currency: windowInfo.currency,
+
+        redirectUrl:
+          process.env.NESTUGE_REDIRECT_URL || callbackUrl,
+
+        metadata: {
+          orderId,
+          applicationId: app.id,
+          applicantEmail: app.email,
+          track: app.track,
+          cohortId: app.cohort_id,
+          cohortName: app.cohort_name,
+        },
+      },
+      {
+        headers: {
+          'x-nestuge-api': apiKey,
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+
+    const checkoutUrl = response.data?.data?.link;
+
+    if (!checkoutUrl) {
+      throw new Error('Nestuge did not return a checkout link');
+    }
+
+    return {
+      provider: 'Nestuge',
+      authorizationUrl: checkoutUrl,
+      reference: orderId,
+      orderId,
+      applicationId: app.id,
+      amount: feeAmount,
+      currency: windowInfo.currency,
+      status: 'Pending',
+    };
+  } catch (err: any) {
+    throw new BadRequestException(
+      `Nestuge checkout initialization failed: ${
+        err.response?.data?.message || err.message
+      }`,
+    );
+  }
+})

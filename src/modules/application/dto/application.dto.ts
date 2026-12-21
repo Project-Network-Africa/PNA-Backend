@@ -100,7 +100,7 @@ export class ExperiencePortfolioStageDto {
 }
 
 export class InitializePaymentDto {
-  @ApiProperty({ enum: PaymentMethodEnum, example: PaymentMethodEnum.PAYSTACK })
+  @ApiProperty({ enum: PaymentMethodEnum, example: PaymentMethodEnum.NESTUGE })
   @IsEnum(PaymentMethodEnum)
   @IsNotEmpty()
   paymentMethod: PaymentMethodEnum;
@@ -112,7 +112,7 @@ export class InitializePaymentDto {
 }
 
 export class VerifyPaymentDto {
-  @ApiProperty({ enum: PaymentMethodEnum, example: PaymentMethodEnum.PAYSTACK })
+  @ApiProperty({ enum: PaymentMethodEnum, example: PaymentMethodEnum.NESTUGE })
   @IsEnum(PaymentMethodEnum)
   @IsNotEmpty()
   paymentMethod: PaymentMethodEnum;

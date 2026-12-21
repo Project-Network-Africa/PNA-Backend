@@ -7,6 +7,8 @@ import {
   Index,
   JoinColumn,
   ManyToOne,
+  CreateDateColumn,
+  PrimaryGeneratedColumn,
   Repository,
   type Relation,
 } from 'typeorm';
@@ -114,8 +116,20 @@ export class Application extends TimestampedEntity {
   @Column({ type: 'integer', default: 1 })
   currentStage: number;
 
-  @Column({ type: 'text', nullable: true })
-  paymentTransactionRef: string | null;
+  @Column({ type: 'varchar', length: 120, nullable: true, unique: true })
+  paymentOrderId?: string | null; // payment_order_id (e.g., PNA_ORD_...)
+
+  @Column({ type: 'varchar', length: 160, nullable: true })
+  paymentTransactionRef?: string | null; // payment_transaction_ref (Nestuge txref)
+
+  @Column({ type: 'varchar', length: 120, nullable: true })
+  paymentProductId?: string | null; // payment_product_id
+
+  @Column({ type: 'varchar', length: 120, nullable: true })
+  paymentPlanId?: string | null; // payment_plan_id
+
+  @Column({ type: 'numeric', precision: 12, scale: 2, nullable: true })
+  lockedFeeAmount?: string | number | null; // locked_fee_amount
 
   @Column({ type: 'timestamptz', nullable: true })
   paidAt: Date | null;
@@ -165,15 +179,6 @@ export class Application extends TimestampedEntity {
   @Column({ type: 'text', nullable: true })
   moreInfoMessage: string | null;
 
-  @Column({
-    type: 'numeric',
-    precision: 10,
-    scale: 2,
-    transformer: numeric,
-    nullable: true,
-  })
-  lockedFeeAmount: number | null;
-
   @Column({ type: 'text', nullable: true })
   profilePictureUrl: string | null;
 
@@ -184,6 +189,40 @@ export class Application extends TimestampedEntity {
   @ManyToOne(() => Profile, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'profile_id' })
   profile: Relation<Profile> | null;
+}
+
+@Entity('payment_transactions')
+@Index(['provider', 'providerTxRef'], { unique: true })
+export class PaymentTransaction {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ type: 'varchar', length: 32 })
+  provider: string; // 'Nestuge'
+
+  @Column({ type: 'varchar', length: 160 })
+  providerTxRef: string; // unique per provider transaction
+
+  @Column({ type: 'varchar', length: 120 })
+  orderId: string; // internal payment_order_id
+
+  @Column({ type: 'uuid' })
+  applicationId: string;
+
+  @Column({ type: 'varchar', length: 64 })
+  eventType: string;
+
+  @Column({ type: 'varchar', length: 32 })
+  status: string;
+
+  @Column({ type: 'numeric', precision: 12, scale: 2, nullable: true })
+  amount?: string | number | null;
+
+  @Column({ type: 'varchar', length: 16, nullable: true })
+  currency?: string | null;
+
+  @CreateDateColumn({ type: 'timestamptz' })
+  createdAt: Date;
 }
 
 @Injectable()

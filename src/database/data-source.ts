@@ -32,6 +32,11 @@ export const dataSource = new DataSource({
   ssl: sslConfig,
   extra: {
     ssl: sslConfig,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+    connectionTimeoutMillis: 15_000,
+    idleTimeoutMillis: 30_000,
+    max: 5,
   },
   entities: [join(import.meta.dirname, `../modules/**/models/*.${fileExt}`)],
   migrations: [join(import.meta.dirname, `migrations/*.${fileExt}`)],

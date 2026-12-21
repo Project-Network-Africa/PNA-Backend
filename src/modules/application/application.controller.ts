@@ -3,13 +3,16 @@ import {
   Controller,
   BadRequestException,
   Get,
+  Req,
   Param,
   Post,
+  HttpCode,
   Put,
   Query,
   UseGuards,
   UseInterceptors,
   ParseFilePipe,
+  Headers as NestHeaders,
   UploadedFile,
   MaxFileSizeValidator,
   FileTypeValidator,
@@ -144,6 +147,19 @@ export class ApplicationController {
     @Body() dto: InitializePaymentDto,
   ) {
     return this.applicationService.initializeStage4Payment(applicationId, dto);
+  }
+
+  @Post('webhooks/nestuge')
+  @HttpCode(200)
+  async nestugeWebhook(
+    @Req() req: Request & { rawBody?: Buffer },
+    @NestHeaders('x-nestuge-signature') signature: string,
+    @Body() body: any,
+  ) {
+    if (!req.rawBody) {
+      throw new BadRequestException('Raw request body is required for signature verification');
+    }
+    return this.applicationService.handleNestugeWebhook(req.rawBody, signature, body);
   }
 
   @Post(':id/stage-4-verify-submit')
