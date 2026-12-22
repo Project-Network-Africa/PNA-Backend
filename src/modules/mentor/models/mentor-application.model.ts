@@ -34,8 +34,8 @@ export class MentorApplication extends TimestampedEntity {
   @Column({ type: 'text' })
   phoneNumber: string;
 
-  @Column({ type: 'text' })
-  country: string;
+  @Column({ type: 'text', nullable: true })
+  country: string | null;
 
   @Column({ type: 'text', nullable: true })
   state: string | null;
@@ -72,6 +72,36 @@ export class MentorApplication extends TimestampedEntity {
 
   @Column({ type: 'timestamptz', nullable: true })
   reviewedAt: Date | null;
+
+  @Column({ type: 'text', nullable: true })
+  currentRole: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  projectImpact: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  mentoringExperience: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  motivation: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  timezone: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  availabilityDuration: string | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  comfortableValidating: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  understandsModel: boolean | null;
+
+  @Column({ type: 'boolean', nullable: true })
+  readyForResponsibility: boolean | null;
+
+  @Column({ type: 'text', nullable: true })
+  additionalInfo: string | null;
 
   @ManyToOne(() => Profile, { onDelete: 'SET NULL' })
   @JoinColumn({ name: 'profile_id' })

@@ -446,23 +446,35 @@ export class AuthService {
       10000 + Math.random() * 90000,
     )}`;
 
+    const [firstName, ...otherNames] = dto.fullName.trim().split(/\s+/);
+    const lastName = otherNames.join(' ');
+    const isLinkedin = /(^|\.)linkedin\.com$/i.test(
+      new URL(dto.linkedinOrPortfolioUrl).hostname,
+    );
+
     const { data: saved, error } = await this.supabase
       .from('mentor_applications')
       .upsert(
         {
-          first_name: dto.firstName.trim(),
-          last_name: dto.lastName.trim(),
+          first_name: firstName,
+          last_name: lastName,
           email: normalizedEmail,
-          phone_number: dto.phoneNumber.trim(),
-          country: dto.country.trim(),
-          state: dto.state?.trim() || null,
-          profession: dto.profession.trim(),
+          phone_number: dto.whatsappNumber.trim(),
+          current_role: dto.currentRole.trim(),
           years_of_experience: dto.yearsOfExperience,
+          profession: dto.expertise,
+          project_impact: dto.projectImpact.trim(),
+          mentoring_experience: dto.mentoringExperience?.trim() || null,
+          motivation: dto.motivation.trim(),
           weekly_availability_hours: dto.weeklyAvailabilityHours,
-          linkedin_link: dto.linkedinLink || null,
-          portfolio_link: dto.portfolioLink || null,
-          resume_url: dto.resumeUrl || null,
-          bio: dto.bio || null,
+          timezone: dto.timezone.trim(),
+          availability_duration: dto.availabilityDuration.trim(),
+          comfortable_validating: dto.comfortableValidating,
+          understands_model: dto.understandsModel,
+          additional_info: dto.additionalInfo?.trim() || null,
+          ready_for_responsibility: dto.readyForResponsibility,
+          linkedin_link: isLinkedin ? dto.linkedinOrPortfolioUrl : null,
+          portfolio_link: isLinkedin ? null : dto.linkedinOrPortfolioUrl,
           reference_code: referenceCode,
           application_status: 'Under Review',
           updated_at: new Date().toISOString(),
@@ -476,24 +488,13 @@ export class AuthService {
       throw new BadRequestException(error.message);
     }
 
-    await this.emailService.sendMentorApplicationSubmissionEmails({
-      mentorEmail: normalizedEmail,
-      firstName: dto.firstName.trim(),
-      lastName: dto.lastName.trim(),
-      phoneNumber: dto.phoneNumber.trim(),
-      country: dto.country.trim(),
-      profession: dto.profession.trim(),
-      yearsOfExperience: dto.yearsOfExperience,
-      weeklyAvailabilityHours: dto.weeklyAvailabilityHours,
-      portfolioLink: dto.portfolioLink,
-      linkedinLink: dto.linkedinLink,
-      resumeUrl: dto.resumeUrl,
-      bio: dto.bio,
+    await this.emailService.sendMentorApplicationSubmissionEmails(
+      { ...dto, email: normalizedEmail },
       referenceCode,
-    });
+    );
 
     await this.supabase.from('admin_audit_logs').insert({
-      actor_name: `${dto.firstName} ${dto.lastName}`.trim(),
+      actor_name: dto.fullName.trim(),
       action_type: 'APPLICATION_SUBMITTED',
       description: `Mentor application submitted by ${normalizedEmail} (${referenceCode})`,
     });
