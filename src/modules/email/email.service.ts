@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Resend } from 'resend';
+import { SubmitMentorApplicationDto } from '../auth/dto/auth.dto.js';
 
 export interface ApplicationReviewEmailPayload {
   applicantEmail: string;
@@ -25,21 +26,8 @@ export interface ApplicationReviewEmailPayload {
   transactionReference: string;
 }
 
-export interface MentorApplicationReviewEmailPayload {
-  mentorEmail: string;
-  firstName: string;
-  lastName: string;
-  phoneNumber: string;
-  country: string;
-  profession: string;
-  yearsOfExperience: number;
-  weeklyAvailabilityHours: number;
-  portfolioLink?: string | null;
-  linkedinLink?: string | null;
-  resumeUrl?: string | null;
-  bio?: string | null;
-  referenceCode: string;
-}
+const escapeHtml = (text: string) =>
+  text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 @Injectable()
 export class EmailService {
@@ -400,8 +388,11 @@ export class EmailService {
     return this.sendEmail(adminEmail, 'Verify Your Admin Sign-In - PN Africa', html);
   }
 
-  async sendMentorApplicationSubmissionEmails(payload: MentorApplicationReviewEmailPayload) {
-    const mentorName = `${payload.firstName} ${payload.lastName}`.trim();
+  async sendMentorApplicationSubmissionEmails(
+    application: SubmitMentorApplicationDto,
+    referenceCode: string,
+  ) {
+    const mentorName = escapeHtml(application.fullName.trim());
 
     // 1. Confirmation Email to Mentor
     const mentorHtml = `
@@ -409,11 +400,11 @@ export class EmailService {
         <h2 style="color: #2563eb;">Mentor Application Submitted!</h2>
         <p style="color: #4b5563; font-size: 16px;">Hello ${mentorName},</p>
         <p style="color: #4b5563; font-size: 16px; line-height: 1.5;">
-          Thank you for applying to mentor with <strong>PN Africa</strong> in the <strong>${payload.profession}</strong> track. Your application has been submitted and is currently <strong>under review</strong> by our team.
+          Thank you for applying to mentor with <strong>PN Africa</strong>. Your application has been submitted and is currently <strong>under review</strong> by our team.
         </p>
         <div style="background-color: #f9fafb; padding: 16px; border-radius: 6px; margin: 20px 0; text-align: center;">
           <p style="margin: 0; font-size: 14px; color: #6b7280;">Your Reference Code:</p>
-          <p style="margin: 8px 0 0 0; font-size: 22px; font-weight: bold; color: #111827;">${payload.referenceCode}</p>
+          <p style="margin: 8px 0 0 0; font-size: 22px; font-weight: bold; color: #111827;">${referenceCode}</p>
         </div>
         <p style="color: #6b7280; font-size: 13px;">
           Once your application is approved, you will receive an acceptance email with cohort onboarding links and instructions to create your Mentor Portal account.
@@ -421,45 +412,53 @@ export class EmailService {
       </div>
     `;
     await this.sendEmail(
-      payload.mentorEmail,
-      `Mentor Application Received (${payload.referenceCode}) - PN Africa`,
+      application.email,
+      `Mentor Application Received (${referenceCode}) - PN Africa`,
       mentorHtml,
     );
 
     // 2. Full Application + CV Email to PN-Africa Review Emails
     const reviewEmails = ['pna-report@googlegroups.com', 'projectnetworkafrica@gmail.com'];
-    const cvSection = payload.resumeUrl
-      ? `<p><strong>Uploaded CV / Resume:</strong> <a href="${payload.resumeUrl}" target="_blank" rel="noopener noreferrer">${payload.resumeUrl}</a></p>`
-      : `<p><strong>Uploaded CV / Resume:</strong> Not provided</p>`;
+    const answers: [question: string, answer: string | number | boolean | undefined][] = [
+      ['Full Name', application.fullName],
+      ['Email', application.email],
+      ['WhatsApp Number', application.whatsappNumber],
+      ['Current role and company', application.currentRole],
+      ['Years of experience', application.yearsOfExperience],
+      ['Area of expertise', application.expertise],
+      ['Product or project led', application.projectImpact],
+      ['Previous mentoring experience', application.mentoringExperience],
+      ['Motivation', application.motivation],
+      ['Hours per week', application.weeklyAvailabilityHours],
+      ['Timezone', application.timezone],
+      ['Available for', application.availabilityDuration],
+      ['Comfortable validating junior talent', application.comfortableValidating],
+      ["Understands PN Africa's model", application.understandsModel],
+      ['Anything else', application.additionalInfo],
+      ['Ready for this responsibility', application.readyForResponsibility],
+      ['LinkedIn or portfolio', application.linkedinOrPortfolioUrl],
+    ];
+    const toText = (answer: string | number | boolean | undefined) =>
+      typeof answer === 'boolean' ? (answer ? 'Yes' : 'No') : String(answer || 'N/A');
 
     const adminHtml = `
       <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto; padding: 24px; border: 1px solid #eaeaea; border-radius: 8px;">
         <h2 style="color: #111827;">New Mentor Application for Review</h2>
-        <p><strong>Reference Code:</strong> ${payload.referenceCode}</p>
+        <p><strong>Reference Code:</strong> ${referenceCode}</p>
         <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 16px 0;" />
-        <h3>Personal &amp; Location</h3>
-        <p><strong>Full Name:</strong> ${mentorName}</p>
-        <p><strong>Email:</strong> ${payload.mentorEmail}</p>
-        <p><strong>Phone Number:</strong> ${payload.phoneNumber}</p>
-        <p><strong>Country:</strong> ${payload.country}</p>
-        <h3>Mentorship Profile</h3>
-        <p><strong>Profession / Track:</strong> ${payload.profession}</p>
-        <p><strong>Years of Experience:</strong> ${payload.yearsOfExperience} yrs</p>
-        <p><strong>Weekly Availability:</strong> ${payload.weeklyAvailabilityHours} hrs/week</p>
-        <p><strong>Portfolio Link:</strong> ${payload.portfolioLink || 'N/A'}</p>
-        <p><strong>LinkedIn Profile:</strong> ${payload.linkedinLink || 'N/A'}</p>
-        ${cvSection}
-        <p><strong>Mentor Bio / Motivation:</strong></p>
-        <blockquote style="background: #f9fafb; padding: 12px 16px; border-left: 4px solid #2563eb; margin: 8px 0;">
-          ${payload.bio || 'N/A'}
-        </blockquote>
+        ${answers
+          .map(
+            ([question, answer]) =>
+              `<p style="white-space: pre-line;"><strong>${question}:</strong> ${escapeHtml(toText(answer))}</p>`,
+          )
+          .join('')}
       </div>
     `;
 
     for (const reviewerEmail of reviewEmails) {
       await this.sendEmail(
         reviewerEmail,
-        `New Mentor Application for Review: ${mentorName} (${payload.referenceCode})`,
+        `New Mentor Application for Review: ${application.fullName.trim()} (${referenceCode})`,
         adminHtml,
       );
     }
